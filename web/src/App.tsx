@@ -1,0 +1,347 @@
+import { useCallback, useEffect, useMemo, useRef, useState, type KeyboardEvent as ReactKeyboardEvent } from "react";
+import { GlassTree } from "./pkg/glassdb";
+import { TreeView } from "./TreeView";
+import { narrate, rolesOf, summarise } from "./narrate";
+import { READ_ONLY_EVENTS, type Op, type Role, type Snapshot, type TraceEvent } from "./types";
+
+const I32_MIN = -2147483648;
+const I32_MAX = 2147483647;
+const SEED = [10, 20, 30, 5, 15, 25, 35, 12, 18, 40, 3, 27];
+
+type Line = { id: number; cmd: string; result: string; detail: string; ok: boolean };
+
+const parseKey = (s: string): number | null => {
+  const n = Number(s.trim());
+  return s.trim() !== "" && Number.isInteger(n) && n >= I32_MIN && n <= I32_MAX ? n : null;
+};
+
+const readSnap = (t: GlassTree): Snapshot => JSON.parse(t.snapshot());
+
+function buildTree(maxKeys: number, entries: [number, string][]) {
+  const t = new GlassTree(maxKeys);
+  for (const [k, v] of entries) t.insert(k, v);
+  return t;
+}
+
+export default function App() {
+  const tree = useRef<GlassTree>(null as unknown as GlassTree);
+  if (!tree.current) tree.current = buildTree(3, SEED.map((k) => [k, `row-${k}`]));
+
+  const [snap, setSnap] = useState<Snapshot>(() => readSnap(tree.current));
+  const [before, setBefore] = useState<Snapshot>(snap);
+  const [trace, setTrace] = useState<TraceEvent[]>([]);
+  const [op, setOp] = useState<Op | null>(null);
+  const [step, setStep] = useState(0);
+  const [playing, setPlaying] = useState(false);
+  const [speed, setSpeed] = useState(700);
+  const [animate, setAnimate] = useState(true);
+  const [lines, setLines] = useState<Line[]>([]);
+  const lineId = useRef(0);
+
+  const [keyText, setKeyText] = useState("22");
+  const [valueText, setValueText] = useState("");
+  const [loText, setLoText] = useState("10");
+  const [hiText, setHiText] = useState("26");
+  const [error, setError] = useState<string | null>(null);
+
+  // ----- replay -----------------------------------------------------------
+
+  useEffect(() => {
+    if (!playing) return;
+    if (step >= trace.length - 1) {
+      setPlaying(false);
+      return;
+    }
+    const timer = setTimeout(() => setStep((s) => s + 1), speed);
+    return () => clearTimeout(timer);
+  }, [playing, step, trace.length, speed]);
+
+  const firstChange = trace.findIndex((e) => !READ_ONLY_EVENTS.has(e.type));
+  // Show the tree as it was until the replay reaches the first structural change.
+  const shown = firstChange !== -1 && step < firstChange ? before : snap;
+
+  const { roles, path, touched } = useMemo(() => {
+    const roles = new Map<number, Role>();
+    const path = new Set<number>(); // nodes reached by descending
+    const touched = new Set<number>(); // nodes read at all, including by scanning sideways
+    trace.slice(0, step + 1).forEach((e) => {
+      if (e.type === "visit") path.add(e.node);
+      if (e.type === "visit" || e.type === "scanLeaf") touched.add(e.node);
+    });
+    const current = trace[step];
+    if (current) for (const [id, role] of rolesOf(current)) roles.set(id, role);
+    return { roles, path, touched };
+  }, [trace, step]);
+
+  const isKeyLit = useCallback(
+    (node: number, key: number) => {
+      if (!op || !trace.length) return false;
+      if (op.kind === "range") return touched.has(node) && shown.nodes.find((n) => n.id === node)?.kind === "leaf" && key >= op.lo && key < op.hi;
+      return key === op.key && roles.get(node) === "hit";
+    },
+    [op, trace.length, touched, roles, shown],
+  );
+
+  // ----- operations -------------------------------------------------------
+
+  const log = (cmd: string, result: string, detail: string, ok = true) =>
+    setLines((ls) => [{ id: ++lineId.current, cmd, result, detail, ok }, ...ls].slice(0, 40));
+
+  const run = (next: Op) => {
+    const t = tree.current;
+    const prev = snap;
+    let cmd = "";
+    let result = "";
+    let ok = true;
+    switch (next.kind) {
+      case "insert": {
+        const old = t.insert(next.key, next.value);
+        cmd = `insert ${next.key} "${next.value}"`;
+        result = old === undefined ? "inserted" : `updated (was "${old}")`;
+        break;
+      }
+      case "get": {
+        const v = t.get(next.key);
+        cmd = `get ${next.key}`;
+        ok = v !== undefined;
+        result = ok ? `"${v}"` : "not found";
+        break;
+      }
+      case "remove": {
+        const v = t.remove(next.key);
+        cmd = `delete ${next.key}`;
+        ok = v !== undefined;
+        result = ok ? `removed "${v}"` : "not found";
+        break;
+      }
+      case "range": {
+        const rows: [number, string][] = JSON.parse(t.range(next.lo, next.hi));
+        cmd = `scan ${next.lo} ≤ key < ${next.hi}`;
+        result = rows.length ? `${rows.length} row${rows.length > 1 ? "s" : ""}: ${rows.map(([k]) => k).join(", ")}` : "0 rows";
+        break;
+      }
+    }
+    const tr: TraceEvent[] = JSON.parse(t.trace());
+    const after = readSnap(t);
+    setBefore(prev);
+    setSnap(after);
+    setTrace(tr);
+    setOp(next);
+    setStep(animate ? 0 : tr.length - 1);
+    setPlaying(animate && tr.length > 1);
+    setError(null);
+    log(cmd, result, summarise(tr, after), ok);
+  };
+
+  const withKey = (f: (key: number) => void) => {
+    const key = parseKey(keyText);
+    if (key === null) return setError("Enter a whole number (32-bit).");
+    f(key);
+  };
+
+  const replaceTree = (t: GlassTree, cmd: string, detail: string) => {
+    tree.current.free();
+    tree.current = t;
+    const s = readSnap(t);
+    setSnap(s);
+    setBefore(s);
+    setTrace([]);
+    setOp(null);
+    setStep(0);
+    setPlaying(false);
+    setError(null);
+    log(cmd, "ok", detail);
+  };
+
+  const allEntries = (): [number, string][] => JSON.parse(tree.current.range(I32_MIN, I32_MAX));
+
+  const changeMaxKeys = (m: number) => {
+    const rows = allEntries();
+    replaceTree(buildTree(m, rows), `set max_keys = ${m}`, `rebuilt ${rows.length} keys`);
+  };
+
+  const insertRandom = (count: number) => {
+    const rows = allEntries();
+    const t = buildTree(snap.maxKeys, rows);
+    const added: number[] = [];
+    while (added.length < count) {
+      const k = Math.floor(Math.random() * 100);
+      if (t.insert(k, `row-${k}`) === undefined) added.push(k);
+      if (t.len >= 100) break;
+    }
+    replaceTree(t, `insert ${added.length} random`, added.join(", "));
+  };
+
+  const reset = () => replaceTree(new GlassTree(snap.maxKeys), "reset", "empty tree");
+
+  // ----- keyboard ---------------------------------------------------------
+
+  useEffect(() => {
+    const onKey = (e: KeyboardEvent) => {
+      if (e.target instanceof HTMLInputElement) return;
+      if (e.key !== "ArrowRight" && e.key !== "ArrowLeft") return;
+      const delta = e.key === "ArrowRight" ? 1 : -1;
+      setPlaying(false);
+      setStep((s) => Math.min(Math.max(s + delta, 0), Math.max(trace.length - 1, 0)));
+    };
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  }, [trace.length]);
+
+  const onEnter = (f: () => void) => (e: ReactKeyboardEvent) => {
+    if (e.key === "Enter") f();
+  };
+
+  const doInsert = () => withKey((key) => run({ kind: "insert", key, value: valueText.trim() || `row-${key}` }));
+  const doRange = () => {
+    const lo = parseKey(loText);
+    const hi = parseKey(hiText);
+    if (lo === null || hi === null) return setError("Range bounds must be whole numbers.");
+    run({ kind: "range", lo, hi });
+  };
+
+  const done = trace.length > 0 && step >= trace.length - 1 && !playing;
+
+  return (
+    <div className="app">
+      <header>
+        <div className="brand">
+          <svg viewBox="0 0 32 32" className="logo" aria-hidden>
+            <rect x="3" y="3" width="26" height="26" rx="7" />
+            <path d="M10 21l6-10 6 10" />
+          </svg>
+          <div>
+            <h1>GlassDB</h1>
+            <p>A database you can see through. This is its B+tree storage engine, written in Rust and running in your browser via WebAssembly.</p>
+          </div>
+        </div>
+        <dl className="stats">
+          <div><dt>keys</dt><dd>{snap.len}</dd></div>
+          <div><dt>height</dt><dd>{snap.height}</dd></div>
+          <div><dt>nodes</dt><dd>{snap.nodes.length}</dd></div>
+          <div><dt>keys / node</dt><dd>{snap.minKeys}–{snap.maxKeys}</dd></div>
+        </dl>
+      </header>
+
+      <main>
+        <aside className="panel controls">
+          <section>
+            <h2>Key</h2>
+            <div className="row">
+              <input aria-label="Key" value={keyText} onChange={(e) => setKeyText(e.target.value)} onKeyDown={onEnter(doInsert)} inputMode="numeric" />
+              <input aria-label="Value (optional)" placeholder="value (optional)" value={valueText} onChange={(e) => setValueText(e.target.value)} onKeyDown={onEnter(doInsert)} />
+            </div>
+            <div className="row buttons">
+              <button className="primary" onClick={doInsert}>Insert</button>
+              <button onClick={() => withKey((key) => run({ kind: "get", key }))}>Search</button>
+              <button className="danger" onClick={() => withKey((key) => run({ kind: "remove", key }))}>Delete</button>
+            </div>
+          </section>
+
+          <section>
+            <h2>Range scan</h2>
+            <div className="row range">
+              <input aria-label="From (inclusive)" value={loText} onChange={(e) => setLoText(e.target.value)} onKeyDown={onEnter(doRange)} />
+              <span>≤ key &lt;</span>
+              <input aria-label="To (exclusive)" value={hiText} onChange={(e) => setHiText(e.target.value)} onKeyDown={onEnter(doRange)} />
+            </div>
+            <button onClick={doRange}>Scan</button>
+          </section>
+
+          {error && <p className="error">{error}</p>}
+
+          <section>
+            <h2>Tree</h2>
+            <label className="field">
+              <span>Max keys per node</span>
+              <select value={snap.maxKeys} onChange={(e) => changeMaxKeys(Number(e.target.value))}>
+                {[3, 4, 5, 6, 7, 8].map((m) => (
+                  <option key={m} value={m}>{m}</option>
+                ))}
+              </select>
+            </label>
+            <div className="row buttons">
+              <button onClick={() => insertRandom(10)}>+10 random</button>
+              <button onClick={reset}>Reset</button>
+            </div>
+          </section>
+
+          <section>
+            <h2>Playback</h2>
+            <label className="field">
+              <span>Animate steps</span>
+              <input type="checkbox" checked={animate} onChange={(e) => setAnimate(e.target.checked)} />
+            </label>
+            <label className="field">
+              <span>Speed</span>
+              <input type="range" min={150} max={1500} step={50} value={1650 - speed} onChange={(e) => setSpeed(1650 - Number(e.target.value))} />
+            </label>
+          </section>
+
+          <section className="legend">
+            <h2>Legend</h2>
+            <ul>
+              <li><i className="sw internal" /> internal node: separators &amp; pointers</li>
+              <li><i className="sw leaf" /> leaf: the actual rows</li>
+              <li><i className="sw active" /> being read</li>
+              <li><i className="sw hit" /> found / written</li>
+              <li><i className="sw change" /> split · merge · new root</li>
+              <li><i className="sw borrow" /> borrow from sibling</li>
+            </ul>
+          </section>
+        </aside>
+
+        <section className="canvas panel">
+          <TreeView snap={shown} roles={roles} path={path} touched={touched} isKeyLit={isKeyLit} />
+          <div className="console" aria-live="polite">
+            {lines.length === 0 && <div className="hint">Insert a key and watch the leaves split. Try 22, then 23 and 24.</div>}
+            {lines.map((l) => (
+              <div key={l.id} className={`line${l.ok ? "" : " bad"}`}>
+                <span className="prompt">glassdb&gt;</span> <span className="cmd">{l.cmd}</span>
+                <span className="arrow"> → </span>
+                <span className="result">{l.result}</span>
+                {l.detail && <span className="detail">  {l.detail}</span>}
+              </div>
+            ))}
+          </div>
+        </section>
+
+        <aside className="panel steps">
+          <div className="steps-head">
+            <h2>What happened</h2>
+            {trace.length > 0 && (
+              <div className="transport">
+                <button aria-label="Previous step" onClick={() => { setPlaying(false); setStep((s) => Math.max(s - 1, 0)); }}>‹</button>
+                <button aria-label={playing ? "Pause" : "Replay"} onClick={() => { if (playing) setPlaying(false); else { if (done) setStep(0); setPlaying(true); } }}>
+                  {playing ? "❚❚" : done ? "↺" : "▶"}
+                </button>
+                <button aria-label="Next step" onClick={() => { setPlaying(false); setStep((s) => Math.min(s + 1, trace.length - 1)); }}>›</button>
+              </div>
+            )}
+          </div>
+          {trace.length === 0 ? (
+            <p className="muted">Run an operation to see every step the engine takes. Use ← → to step through.</p>
+          ) : (
+            <ol>
+              {trace.map((e, i) => (
+                <li key={i} className={`${i === step ? "current" : ""}${i > step ? " future" : ""} t-${e.type}`} onClick={() => { setPlaying(false); setStep(i); }}>
+                  {narrate(e, op, i < firstChange || firstChange === -1 ? before : snap)}
+                </li>
+              ))}
+            </ol>
+          )}
+          <details className="explainer">
+            <summary>How a B+tree works</summary>
+            <p>Every node holds between {snap.minKeys} and {snap.maxKeys} keys (the root may hold fewer). Internal nodes only route: a separator <code>s</code> sends smaller keys left and keys ≥ <code>s</code> right. Rows live in the leaves, which are chained so range scans just walk sideways.</p>
+            <p>Insert past {snap.maxKeys} keys and a node <b>splits</b>, pushing a separator up. When the root splits the tree grows a level, so every leaf always stays at the same depth. Delete below {snap.minKeys} and a node <b>borrows</b> from a sibling or <b>merges</b> with one.</p>
+            <p>That is why a lookup in a billion rows reads only a handful of nodes: the height grows logarithmically.</p>
+          </details>
+        </aside>
+      </main>
+
+      <footer>
+        Open source · Rust + WebAssembly + React · <a href="https://github.com/kselionis/glassdb">source on GitHub</a>
+      </footer>
+    </div>
+  );
+}

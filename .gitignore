@@ -1,0 +1,7 @@
+/target
+node_modules/
+web/dist/
+web/src/pkg/
+*.log
+.DS_Store
+.claude/
