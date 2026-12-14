@@ -10,11 +10,15 @@ type Props = {
   /** Every node read so far. */
   touched: Set<number>;
   isKeyLit: (node: number, key: number) => boolean;
+  /** Pages currently in the buffer pool, mapped to whether they are dirty. */
+  cached: Map<number, boolean>;
+  selected: number | null;
+  onSelect: (id: number) => void;
 };
 
 const PAD = 28;
 
-export function TreeView({ snap, roles, path, touched, isKeyLit }: Props) {
+export function TreeView({ snap, roles, path, touched, isKeyLit, cached, selected, onSelect }: Props) {
   const { placed, width, height } = useMemo(() => layoutTree(snap), [snap]);
   const all = [...placed.values()];
 
@@ -68,8 +72,11 @@ export function TreeView({ snap, roles, path, touched, isKeyLit }: Props) {
         return (
           <g
             key={p.node.id}
-            className={`node ${p.node.kind}${role ? ` role-${role}` : ""}`}
+            className={`node ${p.node.kind}${role ? ` role-${role}` : ""}${selected === p.node.id ? " selected" : ""}`}
             style={{ transform: `translate(${p.x}px, ${p.y}px)` }}
+            onClick={() => onSelect(p.node.id)}
+            role="button"
+            aria-label={`Inspect page ${p.node.id}`}
           >
             <g className="pop">
               <rect className="box" width={p.w} height={NODE_H} rx={7} />
@@ -91,8 +98,14 @@ export function TreeView({ snap, roles, path, touched, isKeyLit }: Props) {
                 </text>
               )}
               <text className="node-id" x={0} y={-6}>
-                #{p.node.id}
+                page {p.node.id}
               </text>
+              {cached.has(p.node.id) && (
+                <g className={`cache-badge${cached.get(p.node.id) ? " dirty" : ""}`}>
+                  <title>{cached.get(p.node.id) ? "in the buffer pool, modified (dirty)" : "in the buffer pool"}</title>
+                  <circle cx={p.w - 4} cy={-9} r={3.5} />
+                </g>
+              )}
             </g>
           </g>
         );

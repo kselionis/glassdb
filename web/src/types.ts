@@ -14,8 +14,27 @@ export type Snapshot = {
   height: number;
   maxKeys: number;
   minKeys: number;
+  pageCount: number;
+  freePages: number;
   nodes: NodeView[];
 };
+
+export type FrameView = { frame: number; page: number | null; dirty: boolean };
+
+export type PoolStats = {
+  hits: number;
+  misses: number;
+  evictions: number;
+  diskReads: number;
+  diskWrites: number;
+};
+
+export type PoolEvent =
+  | { type: "hit"; page: number; frame: number }
+  | { type: "miss"; page: number; frame: number }
+  | { type: "evict"; page: number; frame: number; dirty: boolean };
+
+export type Pool = { frames: FrameView[]; stats: PoolStats; events: PoolEvent[] };
 
 export type TraceEvent =
   | { type: "visit"; node: number }

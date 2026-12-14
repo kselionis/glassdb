@@ -1,4 +1,4 @@
-//! An in-memory B+tree that explains itself.
+//! A paged B+tree that explains itself.
 //!
 //! * Keys are kept sorted inside every node.
 //! * Internal nodes hold only separator keys and child pointers: for a
@@ -10,49 +10,35 @@
 //!   Inserting past the maximum *splits* a node; deleting below the minimum
 //!   *borrows* from a sibling or *merges* with one.
 //!
-//! Nodes live in an arena (`Vec`) and are addressed by [`NodeId`], the same
-//! way an on-disk engine addresses pages by page number. That will make the
-//! next milestone — moving nodes into fixed-size pages on disk — a small step.
+//! Every node lives in its own page (see [`crate::node`] for the byte
+//! layout), and every node access goes through the [`BufferPool`]. A node id
+//! *is* a page number. Freed pages go on a free list and are reused.
 
-use std::fmt;
+use std::marker::PhantomData;
 use std::mem;
+use std::path::Path;
 
-/// Index of a node in the tree's arena. Stable for the node's lifetime;
-/// freed ids are reused.
-pub type NodeId = usize;
+use crate::buffer::BufferPool;
+use crate::codec::Codec;
+use crate::error::{Error, Result};
+use crate::node::{decode_free, encode_free, Header, Node, NODE_HEADER_LEN};
+use crate::storage::{FileStorage, MemoryStorage, PageId, Storage, PAGE_SIZE};
+
+/// A node's id, which is the number of the page it lives in.
+pub type NodeId = PageId;
 
 /// The smallest supported `max_keys`. With fewer than 3 keys per node a split
 /// could leave a node below the minimum fill.
 pub const MIN_MAX_KEYS: usize = 3;
 
-#[derive(Debug, Clone)]
-enum Node<K, V> {
-    Internal {
-        keys: Vec<K>,
-        children: Vec<NodeId>,
-    },
-    Leaf {
-        keys: Vec<K>,
-        values: Vec<V>,
-        next: Option<NodeId>,
-    },
-}
+/// The largest supported `max_keys`. Larger nodes leave too little room per
+/// entry in a 4 KiB page.
+pub const MAX_MAX_KEYS: usize = 255;
 
-impl<K, V> Node<K, V> {
-    fn empty_leaf() -> Self {
-        Node::Leaf {
-            keys: Vec::new(),
-            values: Vec::new(),
-            next: None,
-        }
-    }
+/// Buffer pool size used by [`BTree::new`].
+pub const DEFAULT_POOL_FRAMES: usize = 64;
 
-    fn keys(&self) -> &[K] {
-        match self {
-            Node::Internal { keys, .. } | Node::Leaf { keys, .. } => keys,
-        }
-    }
-}
+const HEADER_PAGE: PageId = 0;
 
 /// One step of an operation, recorded so that it can be replayed.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -85,7 +71,7 @@ pub enum Event<K> {
     /// `to` underflowed and took one key from its right sibling `from`.
     BorrowFromRight { from: NodeId, to: NodeId },
     /// Two siblings were too small to lend, so `removed` was merged into
-    /// `into` and freed.
+    /// `into` and its page freed.
     Merge { into: NodeId, removed: NodeId },
     /// The root was left with a single child, which became the new root: the
     /// tree shrank one level.
@@ -114,34 +100,27 @@ pub struct NodeView<K> {
     pub next: Option<NodeId>,
 }
 
-/// Errors returned when building a tree.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum Error {
-    /// `max_keys` was below [`MIN_MAX_KEYS`].
-    MaxKeysTooSmall(usize),
-}
-
-impl fmt::Display for Error {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Error::MaxKeysTooSmall(n) => {
-                write!(f, "max_keys must be at least {MIN_MAX_KEYS}, got {n}")
-            }
-        }
-    }
-}
-
-impl std::error::Error for Error {}
-
-/// A B+tree map from `K` to `V` that records a trace of every operation.
-#[derive(Debug, Clone)]
-pub struct BTree<K, V> {
-    nodes: Vec<Option<Node<K, V>>>,
-    free: Vec<NodeId>,
-    root: NodeId,
-    max_keys: usize,
-    len: usize,
+/// A B+tree map from `K` to `V`, stored in pages of `S`, that records a
+/// trace of every operation.
+///
+/// Changes reach storage when pages are evicted from the buffer pool or when
+/// [`BTree::flush`] runs. Dropping the tree flushes it, ignoring errors; call
+/// `flush` yourself to see them.
+pub struct BTree<K, V, S: Storage = MemoryStorage> {
+    pool: BufferPool<S>,
+    header: Header,
     trace: Vec<Event<K>>,
+    _values: PhantomData<fn() -> V>,
+}
+
+/// A node that split: the separator to push up and the new right sibling.
+type Split<K> = Option<(K, NodeId)>;
+
+/// What [`BTree::remove_from`] reports back to the parent.
+struct Removed<V> {
+    value: V,
+    keys_left: usize,
+    first_child: Option<NodeId>,
 }
 
 /// Index of the child to follow for `key` in an internal node.
@@ -149,60 +128,124 @@ fn child_index<K: Ord>(keys: &[K], key: &K) -> usize {
     keys.partition_point(|k| k <= key)
 }
 
-impl<K: Ord + Clone, V> BTree<K, V> {
-    /// Creates an empty tree whose nodes hold at most `max_keys` keys.
-    pub fn new(max_keys: usize) -> Result<Self, Error> {
-        if max_keys < MIN_MAX_KEYS {
-            return Err(Error::MaxKeysTooSmall(max_keys));
-        }
+impl<K: Codec + Ord + Clone, V: Codec> BTree<K, V, MemoryStorage> {
+    /// Creates an empty in-memory tree whose nodes hold at most `max_keys`
+    /// keys.
+    pub fn new(max_keys: usize) -> Result<Self> {
+        Self::open(MemoryStorage::new(), max_keys, DEFAULT_POOL_FRAMES)
+    }
+}
+
+impl<K: Codec + Ord + Clone, V: Codec> BTree<K, V, FileStorage> {
+    /// Opens the tree in the file at `path`, creating it if needed.
+    pub fn open_file(path: impl AsRef<Path>, max_keys: usize, pool_frames: usize) -> Result<Self> {
+        Self::open(FileStorage::open(path)?, max_keys, pool_frames)
+    }
+}
+
+impl<K: Codec + Ord + Clone, V: Codec, S: Storage> BTree<K, V, S> {
+    /// Opens the tree stored in `storage` with a pool of `pool_frames`
+    /// frames. Empty storage gets a new tree with nodes of at most `max_keys`
+    /// keys; otherwise `max_keys` is read from the header.
+    pub fn open(storage: S, max_keys: usize, pool_frames: usize) -> Result<Self> {
+        let mut pool = BufferPool::new(storage, pool_frames);
+        let header = if pool.page_count() == 0 {
+            if !(MIN_MAX_KEYS..=MAX_MAX_KEYS).contains(&max_keys) {
+                return Err(Error::MaxKeysOutOfRange {
+                    got: max_keys,
+                    min: MIN_MAX_KEYS,
+                    max: MAX_MAX_KEYS,
+                });
+            }
+            let header_page = pool.allocate()?;
+            let root = pool.allocate()?;
+            debug_assert_eq!((header_page, root), (HEADER_PAGE, 1));
+            let header = Header {
+                max_keys: max_keys as u32,
+                root,
+                free_head: 0,
+                free_count: 0,
+                len: 0,
+            };
+            pool.write(root, &Node::<K, V>::empty_leaf().encode())?;
+            pool.write(HEADER_PAGE, &header.encode())?;
+            pool.flush()?;
+            header
+        } else {
+            Header::decode(&pool.peek(HEADER_PAGE)?[..])?.ok_or(Error::NotADatabase)?
+        };
+        pool.reset_stats();
+        pool.clear_events();
         Ok(Self {
-            nodes: vec![Some(Node::empty_leaf())],
-            free: Vec::new(),
-            root: 0,
-            max_keys,
-            len: 0,
+            pool,
+            header,
             trace: Vec::new(),
+            _values: PhantomData,
         })
     }
 
     /// The most keys a node may hold.
     pub fn max_keys(&self) -> usize {
-        self.max_keys
+        self.header.max_keys as usize
     }
 
     /// The fewest keys a non-root node may hold.
     pub fn min_keys(&self) -> usize {
-        self.max_keys / 2
+        self.max_keys() / 2
+    }
+
+    /// The largest encoded key + value size accepted, chosen so that a full
+    /// node always fits in one page.
+    pub fn max_entry_size(&self) -> usize {
+        let max = self.max_keys();
+        (PAGE_SIZE - NODE_HEADER_LEN - 4 * (max + 2)) / (max + 1)
     }
 
     /// Number of key/value pairs.
     pub fn len(&self) -> usize {
-        self.len
+        self.header.len as usize
     }
 
     pub fn is_empty(&self) -> bool {
-        self.len == 0
+        self.header.len == 0
     }
 
     /// Id of the root node.
     pub fn root(&self) -> NodeId {
-        self.root
+        self.header.root
     }
 
-    /// Number of levels, counting the leaves. An empty tree has height 1.
-    pub fn height(&self) -> usize {
-        let mut height = 1;
-        let mut id = self.root;
-        while let Node::Internal { children, .. } = self.node(id) {
-            id = children[0];
-            height += 1;
-        }
-        height
+    /// Pages in storage, including the header and free pages.
+    pub fn page_count(&self) -> u32 {
+        self.pool.page_count()
+    }
+
+    /// Pages on the free list, waiting to be reused.
+    pub fn free_pages(&self) -> u32 {
+        self.header.free_count
     }
 
     /// Number of live nodes.
     pub fn node_count(&self) -> usize {
-        self.nodes.len() - self.free.len()
+        (self.page_count() - 1 - self.header.free_count) as usize
+    }
+
+    /// The buffer pool, for its statistics, frames and events.
+    pub fn pool(&self) -> &BufferPool<S> {
+        &self.pool
+    }
+
+    /// Flushes and replaces the buffer pool with one of `frames` frames.
+    pub fn set_pool_frames(&mut self, frames: usize) -> Result<()> {
+        self.write_header()?;
+        self.pool.resize(frames)?;
+        self.pool.clear_events();
+        Ok(())
+    }
+
+    /// Zeroes the buffer pool's counters.
+    pub fn reset_pool_stats(&mut self) {
+        self.pool.reset_stats();
     }
 
     /// The steps taken by the most recent operation.
@@ -210,456 +253,431 @@ impl<K: Ord + Clone, V> BTree<K, V> {
         &self.trace
     }
 
-    /// Removes every entry, keeping `max_keys`.
-    pub fn clear(&mut self) {
-        self.nodes = vec![Some(Node::empty_leaf())];
-        self.free.clear();
-        self.root = 0;
-        self.len = 0;
-        self.trace.clear();
+    /// Writes the header and every dirty page to storage and syncs it.
+    pub fn flush(&mut self) -> Result<()> {
+        self.write_header()?;
+        self.pool.flush()?;
+        Ok(())
+    }
+
+    /// Number of levels, counting the leaves. An empty tree has height 1.
+    pub fn height(&mut self) -> Result<usize> {
+        let mut height = 1;
+        let mut id = self.header.root;
+        while let Node::Internal { children, .. } = self.inspect(id)? {
+            id = children[0];
+            height += 1;
+        }
+        Ok(height)
+    }
+
+    /// Removes every entry, freeing every page but the root's.
+    pub fn clear(&mut self) -> Result<()> {
+        self.begin();
+        let ids: Vec<NodeId> = self.snapshot()?.into_iter().map(|n| n.id).collect();
+        for id in ids {
+            self.release(id)?;
+        }
+        self.header.root = self.alloc(&Node::empty_leaf())?;
+        self.header.len = 0;
+        self.pool.clear_events();
+        Ok(())
     }
 
     // ----- lookups -------------------------------------------------------
 
     /// Returns the value for `key`, recording the path taken.
-    pub fn get(&mut self, key: &K) -> Option<&V> {
-        self.trace.clear();
-        let leaf = self.find_leaf(key);
-        let pos = self.node(leaf).keys().binary_search(key).ok();
-        self.trace.push(match pos {
-            Some(_) => Event::Found { node: leaf },
-            None => Event::NotFound { node: leaf },
-        });
-        let Node::Leaf { values, .. } = self.node(leaf) else {
+    pub fn get(&mut self, key: &K) -> Result<Option<V>> {
+        self.begin();
+        let (leaf, node) = self.find_leaf(key)?;
+        let Node::Leaf {
+            keys, mut values, ..
+        } = node
+        else {
             unreachable!("find_leaf returned an internal node")
         };
-        pos.map(|i| &values[i])
+        Ok(match keys.binary_search(key) {
+            Ok(i) => {
+                self.trace.push(Event::Found { node: leaf });
+                Some(values.swap_remove(i))
+            }
+            Err(_) => {
+                self.trace.push(Event::NotFound { node: leaf });
+                None
+            }
+        })
     }
 
-    pub fn contains_key(&mut self, key: &K) -> bool {
-        self.get(key).is_some()
+    pub fn contains_key(&mut self, key: &K) -> Result<bool> {
+        Ok(self.get(key)?.is_some())
     }
 
     /// Returns every entry with `lo <= key < hi`, in order, by walking down
     /// to the first leaf and then along the leaf chain.
-    pub fn range(&mut self, lo: &K, hi: &K) -> Vec<(&K, &V)> {
-        self.trace.clear();
-        let mut hits = Vec::new();
-        if lo < hi {
-            let mut leaf = Some(self.find_leaf(lo));
-            'scan: while let Some(id) = leaf {
-                self.trace.push(Event::ScanLeaf { node: id });
-                let Node::Leaf { keys, next, .. } = self.node(id) else {
-                    unreachable!("leaf chain points at an internal node")
-                };
-                let start = keys.partition_point(|k| k < lo);
-                for (i, k) in keys.iter().enumerate().skip(start) {
-                    if k >= hi {
-                        break 'scan;
-                    }
-                    hits.push((id, i));
-                }
-                leaf = *next;
-            }
+    pub fn range(&mut self, lo: &K, hi: &K) -> Result<Vec<(K, V)>> {
+        self.begin();
+        if lo >= hi {
+            return Ok(Vec::new());
         }
-        hits.into_iter().map(|(id, i)| self.entry(id, i)).collect()
+        let (id, node) = self.find_leaf(lo)?;
+        self.scan(id, node, Some(lo), Some(hi))
     }
 
-    /// Iterates over all entries in key order.
-    pub fn iter(&self) -> Iter<'_, K, V> {
-        let mut id = self.root;
-        while let Node::Internal { children, .. } = self.node(id) {
-            id = children[0];
+    /// Every entry in key order.
+    pub fn entries(&mut self) -> Result<Vec<(K, V)>> {
+        self.begin();
+        let mut id = self.header.root;
+        loop {
+            self.trace.push(Event::Visit { node: id });
+            match self.load(id)? {
+                Node::Internal { children, .. } => id = children[0],
+                leaf => return self.scan(id, leaf, None, None),
+            }
         }
-        Iter {
-            tree: self,
-            leaf: Some(id),
-            pos: 0,
+    }
+
+    fn scan(
+        &mut self,
+        mut id: NodeId,
+        mut node: Node<K, V>,
+        lo: Option<&K>,
+        hi: Option<&K>,
+    ) -> Result<Vec<(K, V)>> {
+        let mut out = Vec::new();
+        loop {
+            self.trace.push(Event::ScanLeaf { node: id });
+            let Node::Leaf { keys, values, next } = node else {
+                unreachable!("leaf chain points at an internal node")
+            };
+            for (k, v) in keys.into_iter().zip(values) {
+                if lo.is_some_and(|lo| k < *lo) {
+                    continue;
+                }
+                if hi.is_some_and(|hi| k >= *hi) {
+                    return Ok(out);
+                }
+                out.push((k, v));
+            }
+            match next {
+                Some(n) => {
+                    id = n;
+                    node = self.load(n)?;
+                }
+                None => return Ok(out),
+            }
         }
     }
 
     // ----- insert --------------------------------------------------------
 
     /// Inserts `key -> value`. Returns the previous value if the key existed.
-    pub fn insert(&mut self, key: K, value: V) -> Option<V> {
-        self.trace.clear();
-        let root = self.root;
-        let (old, split) = self.insert_into(root, key, value);
+    pub fn insert(&mut self, key: K, value: V) -> Result<Option<V>> {
+        self.begin();
+        let size = key.encoded_len() + value.encoded_len();
+        if size > self.max_entry_size() {
+            return Err(Error::EntryTooLarge {
+                size,
+                max: self.max_entry_size(),
+            });
+        }
+        let root = self.header.root;
+        let (old, split) = self.insert_into(root, key, value)?;
         if let Some((separator, right)) = split {
-            let new_root = self.alloc(Node::Internal {
+            let new_root = self.alloc(&Node::Internal {
                 keys: vec![separator],
                 children: vec![root, right],
-            });
-            self.root = new_root;
+            })?;
+            self.header.root = new_root;
             self.trace.push(Event::NewRoot { root: new_root });
         }
         if old.is_none() {
-            self.len += 1;
+            self.header.len += 1;
         }
-        old
+        Ok(old)
     }
 
     /// Inserts below `id`. Returns the replaced value, and — if `id` had to
     /// split — the separator and the new right sibling for the parent.
-    fn insert_into(&mut self, id: NodeId, key: K, value: V) -> (Option<V>, Option<(K, NodeId)>) {
+    fn insert_into(&mut self, id: NodeId, key: K, value: V) -> Result<(Option<V>, Split<K>)> {
         self.trace.push(Event::Visit { node: id });
-        let descend = match self.node(id) {
+        let mut node = self.load(id)?;
+        let (i, child) = match &mut node {
             Node::Internal { keys, children } => {
                 let i = child_index(keys, &key);
-                Some((i, children[i]))
+                (i, children[i])
             }
-            Node::Leaf { .. } => None,
-        };
-
-        match descend {
-            None => {
-                let Node::Leaf { keys, values, .. } = self.node_mut(id) else {
-                    unreachable!()
-                };
+            Node::Leaf { keys, values, .. } => {
                 match keys.binary_search(&key) {
                     Ok(i) => {
                         let old = mem::replace(&mut values[i], value);
+                        self.store(id, &node)?;
                         self.trace.push(Event::Updated { node: id });
-                        return (Some(old), None);
+                        return Ok((Some(old), None));
                     }
                     Err(i) => {
                         keys.insert(i, key);
                         values.insert(i, value);
-                        self.trace.push(Event::Inserted { node: id });
                     }
                 }
+                self.trace.push(Event::Inserted { node: id });
+                return Ok((None, self.store_or_split(id, node)?));
             }
-            Some((i, child)) => {
-                let (old, split) = self.insert_into(child, key, value);
-                let Some((separator, right)) = split else {
-                    return (old, None);
-                };
-                let Node::Internal { keys, children } = self.node_mut(id) else {
-                    unreachable!()
-                };
-                keys.insert(i, separator);
-                children.insert(i + 1, right);
-            }
-        }
+        };
 
-        let split = (self.node(id).keys().len() > self.max_keys).then(|| self.split(id));
-        (None, split)
+        let (old, split) = self.insert_into(child, key, value)?;
+        let Some((separator, right)) = split else {
+            // The child absorbed the insert; this node is unchanged.
+            return Ok((old, None));
+        };
+        if let Node::Internal { keys, children } = &mut node {
+            keys.insert(i, separator);
+            children.insert(i + 1, right);
+        }
+        Ok((None, self.store_or_split(id, node)?))
+    }
+
+    fn store_or_split(&mut self, id: NodeId, node: Node<K, V>) -> Result<Split<K>> {
+        if node.keys().len() > self.max_keys() {
+            self.split(id, node).map(Some)
+        } else {
+            self.store(id, &node)?;
+            Ok(None)
+        }
     }
 
     /// Splits an overflowing node in two and returns the separator to push up
     /// together with the new right node.
-    fn split(&mut self, id: NodeId) -> (K, NodeId) {
-        let (separator, right_node) = match self.node_mut(id) {
-            Node::Leaf { keys, values, next } => {
+    fn split(&mut self, id: NodeId, node: Node<K, V>) -> Result<(K, NodeId)> {
+        let (separator, right) = match node {
+            Node::Leaf {
+                mut keys,
+                mut values,
+                next,
+            } => {
                 let mid = keys.len() / 2;
                 let right_keys = keys.split_off(mid);
                 let right_values = values.split_off(mid);
                 // In a B+tree the leaf keeps every key; the parent gets a copy.
                 let separator = right_keys[0].clone();
-                (
-                    separator,
-                    Node::Leaf {
-                        keys: right_keys,
-                        values: right_values,
-                        next: *next,
+                let right = self.alloc(&Node::Leaf {
+                    keys: right_keys,
+                    values: right_values,
+                    next,
+                })?;
+                self.store(
+                    id,
+                    &Node::Leaf {
+                        keys,
+                        values,
+                        next: Some(right),
                     },
-                )
+                )?;
+                (separator, right)
             }
-            Node::Internal { keys, children } => {
+            Node::Internal {
+                mut keys,
+                mut children,
+            } => {
                 let mid = keys.len() / 2;
                 let mut right_keys = keys.split_off(mid);
                 // In an internal node the middle key moves up and is not kept.
                 let separator = right_keys.remove(0);
                 let right_children = children.split_off(mid + 1);
-                (
-                    separator,
-                    Node::Internal {
-                        keys: right_keys,
-                        children: right_children,
-                    },
-                )
+                let right = self.alloc(&Node::Internal {
+                    keys: right_keys,
+                    children: right_children,
+                })?;
+                self.store(id, &Node::Internal { keys, children })?;
+                (separator, right)
             }
         };
-        let right = self.alloc(right_node);
-        if let Node::Leaf { next, .. } = self.node_mut(id) {
-            *next = Some(right);
-        }
         self.trace.push(Event::Split {
             left: id,
             right,
             separator: separator.clone(),
         });
-        (separator, right)
+        Ok((separator, right))
     }
 
     // ----- remove --------------------------------------------------------
 
     /// Removes `key`, returning its value if it was present.
-    pub fn remove(&mut self, key: &K) -> Option<V> {
-        self.trace.clear();
-        let root = self.root;
-        let removed = self.remove_from(root, key);
-        if removed.is_some() {
-            self.len -= 1;
+    pub fn remove(&mut self, key: &K) -> Result<Option<V>> {
+        self.begin();
+        let root = self.header.root;
+        let Some(removed) = self.remove_from(root, key)? else {
+            return Ok(None);
+        };
+        self.header.len -= 1;
+        if let (0, Some(child)) = (removed.keys_left, removed.first_child) {
+            self.release(root)?;
+            self.header.root = child;
+            self.trace.push(Event::RootCollapsed {
+                old: root,
+                new: child,
+            });
         }
-        if let Node::Internal { keys, children } = self.node(self.root) {
-            if keys.is_empty() {
-                let (old, new) = (self.root, children[0]);
-                self.release(old);
-                self.root = new;
-                self.trace.push(Event::RootCollapsed { old, new });
-            }
-        }
-        removed
+        Ok(Some(removed.value))
     }
 
-    fn remove_from(&mut self, id: NodeId, key: &K) -> Option<V> {
+    fn remove_from(&mut self, id: NodeId, key: &K) -> Result<Option<Removed<V>>> {
         self.trace.push(Event::Visit { node: id });
-        let descend = match self.node(id) {
+        let mut node = self.load(id)?;
+        let (i, child) = match &mut node {
+            Node::Leaf { keys, values, .. } => {
+                let Ok(i) = keys.binary_search(key) else {
+                    self.trace.push(Event::NotFound { node: id });
+                    return Ok(None);
+                };
+                keys.remove(i);
+                let value = values.remove(i);
+                let keys_left = keys.len();
+                self.store(id, &node)?;
+                self.trace.push(Event::Removed { node: id });
+                return Ok(Some(Removed {
+                    value,
+                    keys_left,
+                    first_child: None,
+                }));
+            }
             Node::Internal { keys, children } => {
                 let i = child_index(keys, key);
-                Some((i, children[i]))
+                (i, children[i])
             }
-            Node::Leaf { .. } => None,
         };
 
-        match descend {
-            None => {
-                let Node::Leaf { keys, values, .. } = self.node_mut(id) else {
-                    unreachable!()
-                };
-                let removed = keys.binary_search(key).ok().map(|i| {
-                    keys.remove(i);
-                    values.remove(i)
-                });
-                self.trace.push(match removed {
-                    Some(_) => Event::Removed { node: id },
-                    None => Event::NotFound { node: id },
-                });
-                removed
-            }
-            Some((i, child)) => {
-                let removed = self.remove_from(child, key)?;
-                if self.node(child).keys().len() < self.min_keys() {
-                    self.rebalance(id, i);
-                }
-                Some(removed)
-            }
+        let Some(removed) = self.remove_from(child, key)? else {
+            return Ok(None);
+        };
+        if removed.keys_left < self.min_keys() {
+            self.rebalance(&mut node, i)?;
+            self.store(id, &node)?;
         }
+        let Node::Internal { keys, children } = &node else {
+            unreachable!()
+        };
+        Ok(Some(Removed {
+            value: removed.value,
+            keys_left: keys.len(),
+            first_child: Some(children[0]),
+        }))
     }
 
-    /// Fixes the underflowing child at position `i` of `parent`: borrow from a
-    /// sibling that can spare a key, otherwise merge with one.
-    fn rebalance(&mut self, parent: NodeId, i: usize) {
-        let Node::Internal { children, .. } = self.node(parent) else {
+    /// Fixes the underflowing child `i` of `parent`: borrow from a sibling
+    /// that can spare a key, otherwise merge with one. The caller stores
+    /// `parent`.
+    fn rebalance(&mut self, parent: &mut Node<K, V>, i: usize) -> Result<()> {
+        let Node::Internal {
+            keys: seps,
+            children,
+        } = parent
+        else {
             unreachable!("rebalance on a leaf")
         };
-        let left = i.checked_sub(1).map(|j| children[j]);
-        let child = children[i];
-        let right = children.get(i + 1).copied();
         let min = self.min_keys();
+        let child_id = children[i];
+        let mut child = self.load(child_id)?;
 
-        if let Some(left) = left.filter(|&l| self.node(l).keys().len() > min) {
-            self.borrow_from_left(parent, i, left, child);
-        } else if let Some(right) = right.filter(|&r| self.node(r).keys().len() > min) {
-            self.borrow_from_right(parent, i, child, right);
-        } else if left.is_some() {
-            self.merge(parent, i - 1);
-        } else {
-            self.merge(parent, i);
+        let mut left = None;
+        if i > 0 {
+            let left_id = children[i - 1];
+            let mut left_node = self.load(left_id)?;
+            if left_node.keys().len() > min {
+                borrow_from_left(&mut seps[i - 1], &mut left_node, &mut child);
+                self.store(left_id, &left_node)?;
+                self.store(child_id, &child)?;
+                self.trace.push(Event::BorrowFromLeft {
+                    from: left_id,
+                    to: child_id,
+                });
+                return Ok(());
+            }
+            left = Some((left_id, left_node));
         }
-    }
 
-    fn borrow_from_left(&mut self, parent: NodeId, i: usize, left: NodeId, child: NodeId) {
-        let mut left_node = self.take(left);
-        let mut child_node = self.take(child);
-        let Node::Internal {
-            keys: parent_keys, ..
-        } = self.node_mut(parent)
-        else {
-            unreachable!()
-        };
-        match (&mut left_node, &mut child_node) {
-            (
-                Node::Leaf {
-                    keys: lk,
-                    values: lv,
-                    ..
-                },
-                Node::Leaf {
-                    keys: ck,
-                    values: cv,
-                    ..
-                },
-            ) => {
-                ck.insert(0, lk.pop().expect("lender has spare keys"));
-                cv.insert(0, lv.pop().expect("lender has spare values"));
-                parent_keys[i - 1] = ck[0].clone();
+        if let Some(&right_id) = children.get(i + 1) {
+            let mut right_node = self.load(right_id)?;
+            if right_node.keys().len() > min {
+                borrow_from_right(&mut seps[i], &mut child, &mut right_node);
+                self.store(child_id, &child)?;
+                self.store(right_id, &right_node)?;
+                self.trace.push(Event::BorrowFromRight {
+                    from: right_id,
+                    to: child_id,
+                });
+                return Ok(());
             }
-            (
-                Node::Internal {
-                    keys: lk,
-                    children: lc,
-                },
-                Node::Internal {
-                    keys: ck,
-                    children: cc,
-                },
-            ) => {
-                // Rotate right through the parent.
-                let lent = lk.pop().expect("lender has spare keys");
-                ck.insert(0, mem::replace(&mut parent_keys[i - 1], lent));
-                cc.insert(0, lc.pop().expect("lender has spare children"));
+            if left.is_none() {
+                let separator = seps.remove(i);
+                children.remove(i + 1);
+                merge_into(&mut child, separator, right_node);
+                self.store(child_id, &child)?;
+                self.release(right_id)?;
+                self.trace.push(Event::Merge {
+                    into: child_id,
+                    removed: right_id,
+                });
+                return Ok(());
             }
-            _ => unreachable!("siblings on different levels"),
         }
-        self.put(left, left_node);
-        self.put(child, child_node);
-        self.trace.push(Event::BorrowFromLeft {
-            from: left,
-            to: child,
-        });
-    }
 
-    fn borrow_from_right(&mut self, parent: NodeId, i: usize, child: NodeId, right: NodeId) {
-        let mut child_node = self.take(child);
-        let mut right_node = self.take(right);
-        let Node::Internal {
-            keys: parent_keys, ..
-        } = self.node_mut(parent)
-        else {
-            unreachable!()
-        };
-        match (&mut child_node, &mut right_node) {
-            (
-                Node::Leaf {
-                    keys: ck,
-                    values: cv,
-                    ..
-                },
-                Node::Leaf {
-                    keys: rk,
-                    values: rv,
-                    ..
-                },
-            ) => {
-                ck.push(rk.remove(0));
-                cv.push(rv.remove(0));
-                parent_keys[i] = rk[0].clone();
-            }
-            (
-                Node::Internal {
-                    keys: ck,
-                    children: cc,
-                },
-                Node::Internal {
-                    keys: rk,
-                    children: rc,
-                },
-            ) => {
-                // Rotate left through the parent.
-                let lent = rk.remove(0);
-                ck.push(mem::replace(&mut parent_keys[i], lent));
-                cc.push(rc.remove(0));
-            }
-            _ => unreachable!("siblings on different levels"),
-        }
-        self.put(child, child_node);
-        self.put(right, right_node);
-        self.trace.push(Event::BorrowFromRight {
-            from: right,
-            to: child,
-        });
-    }
-
-    /// Merges child `i + 1` of `parent` into child `i`.
-    fn merge(&mut self, parent: NodeId, i: usize) {
-        let Node::Internal { keys, children } = self.node_mut(parent) else {
-            unreachable!()
-        };
-        let separator = keys.remove(i);
-        let right = children.remove(i + 1);
-        let left = children[i];
-        let right_node = self.release(right);
-        match (self.node_mut(left), right_node) {
-            (
-                Node::Leaf {
-                    keys: lk,
-                    values: lv,
-                    next: ln,
-                },
-                Node::Leaf {
-                    keys: rk,
-                    values: rv,
-                    next: rn,
-                },
-            ) => {
-                lk.extend(rk);
-                lv.extend(rv);
-                *ln = rn;
-            }
-            (
-                Node::Internal {
-                    keys: lk,
-                    children: lc,
-                },
-                Node::Internal {
-                    keys: rk,
-                    children: rc,
-                },
-            ) => {
-                // The separator comes back down between the two halves.
-                lk.push(separator);
-                lk.extend(rk);
-                lc.extend(rc);
-            }
-            _ => unreachable!("siblings on different levels"),
-        }
+        let (left_id, mut left_node) = left.expect("an internal node has at least two children");
+        let separator = seps.remove(i - 1);
+        children.remove(i);
+        merge_into(&mut left_node, separator, child);
+        self.store(left_id, &left_node)?;
+        self.release(child_id)?;
         self.trace.push(Event::Merge {
-            into: left,
-            removed: right,
+            into: left_id,
+            removed: child_id,
         });
+        Ok(())
     }
 
     // ----- inspection ----------------------------------------------------
 
-    /// Every live node, breadth-first from the root.
-    pub fn snapshot(&self) -> Vec<NodeView<K>> {
+    /// Every live node, breadth-first from the root. Reads pages without
+    /// touching the buffer pool's cache or statistics.
+    pub fn snapshot(&mut self) -> Result<Vec<NodeView<K>>> {
         let mut out = Vec::with_capacity(self.node_count());
-        let mut queue = std::collections::VecDeque::from([self.root]);
+        let mut queue = std::collections::VecDeque::from([self.header.root]);
         while let Some(id) = queue.pop_front() {
-            let view = match self.node(id) {
+            out.push(match self.inspect(id)? {
                 Node::Internal { keys, children } => {
                     queue.extend(children.iter().copied());
                     NodeView {
                         id,
                         kind: NodeKind::Internal,
-                        keys: keys.clone(),
-                        children: children.clone(),
+                        keys,
+                        children,
                         next: None,
                     }
                 }
                 Node::Leaf { keys, next, .. } => NodeView {
                     id,
                     kind: NodeKind::Leaf,
-                    keys: keys.clone(),
+                    keys,
                     children: Vec::new(),
-                    next: *next,
+                    next,
                 },
-            };
-            out.push(view);
+            });
         }
-        out
+        Ok(out)
     }
 
-    /// Checks every structural invariant of the tree. Meant for tests and
-    /// debugging; returns a description of the first violation found.
-    pub fn check_invariants(&self) -> Result<(), String> {
+    /// The raw bytes of page `id`, without touching the cache.
+    pub fn page_bytes(&mut self, id: PageId) -> Result<Vec<u8>> {
+        Ok(self.pool.peek(id)?.to_vec())
+    }
+
+    /// Checks every structural invariant of the tree and its pages. Meant for
+    /// tests and debugging; returns a description of the first violation.
+    pub fn check_invariants(&mut self) -> std::result::Result<(), String> {
         let mut leaves = Vec::new();
         let mut leaf_depth = None;
         let mut reachable = 0;
         self.check_node(
-            self.root,
+            self.header.root,
             None,
             None,
             0,
@@ -668,10 +686,26 @@ impl<K: Ord + Clone, V> BTree<K, V> {
             &mut reachable,
         )?;
 
-        if reachable != self.node_count() {
+        let mut free = 0;
+        let mut cur = self.header.free_head;
+        while cur != 0 {
+            free += 1;
+            if free > self.page_count() {
+                return Err("free list has a cycle".into());
+            }
+            let page = self.pool.peek(cur).map_err(|e| e.to_string())?;
+            cur = decode_free(&page[..]).map_err(|e| format!("free list: {e}"))?;
+        }
+        if free != self.header.free_count {
             return Err(format!(
-                "{reachable} nodes reachable but {} allocated",
-                self.node_count()
+                "free list holds {free} pages, header says {}",
+                self.header.free_count
+            ));
+        }
+        if 1 + reachable + free != self.page_count() {
+            return Err(format!(
+                "{reachable} nodes + {free} free pages + header != {} pages: some pages leaked",
+                self.page_count()
             ));
         }
 
@@ -682,10 +716,10 @@ impl<K: Ord + Clone, V> BTree<K, V> {
                 return Err("leaf chain has a cycle".into());
             }
             chain.push(id);
-            let Node::Leaf { next, .. } = self.node(id) else {
-                return Err(format!("leaf chain points at internal node {id}"));
+            let Ok(Node::Leaf { next, .. }) = self.inspect(id) else {
+                return Err(format!("leaf chain points at non-leaf page {id}"));
             };
-            cur = *next;
+            cur = next;
         }
         if chain != leaves {
             return Err(format!(
@@ -693,43 +727,48 @@ impl<K: Ord + Clone, V> BTree<K, V> {
             ));
         }
 
-        let count: usize = leaves.iter().map(|&id| self.node(id).keys().len()).sum();
-        if count != self.len {
-            return Err(format!("len is {} but leaves hold {count} keys", self.len));
+        let mut count = 0;
+        for &id in &leaves {
+            count += self.inspect(id).map_err(|e| e.to_string())?.keys().len();
+        }
+        if count != self.len() {
+            return Err(format!(
+                "len is {} but leaves hold {count} keys",
+                self.len()
+            ));
         }
         Ok(())
     }
 
     #[allow(clippy::too_many_arguments)]
     fn check_node(
-        &self,
+        &mut self,
         id: NodeId,
         lo: Option<&K>,
         hi: Option<&K>,
         depth: usize,
         leaf_depth: &mut Option<usize>,
         leaves: &mut Vec<NodeId>,
-        reachable: &mut usize,
-    ) -> Result<(), String> {
-        let node = self
-            .nodes
-            .get(id)
-            .and_then(Option::as_ref)
-            .ok_or_else(|| format!("node {id} is referenced but free"))?;
+        reachable: &mut u32,
+    ) -> std::result::Result<(), String> {
+        if id == HEADER_PAGE || id >= self.page_count() {
+            return Err(format!("pointer to invalid page {id}"));
+        }
+        let node = self.inspect(id).map_err(|e| format!("page {id}: {e}"))?;
         *reachable += 1;
         let keys = node.keys();
 
         if !keys.windows(2).all(|w| w[0] < w[1]) {
             return Err(format!("keys of node {id} are not strictly increasing"));
         }
-        if keys.len() > self.max_keys {
+        if keys.len() > self.max_keys() {
             return Err(format!(
                 "node {id} has {} keys, max is {}",
                 keys.len(),
-                self.max_keys
+                self.max_keys()
             ));
         }
-        if id != self.root && keys.len() < self.min_keys() {
+        if id != self.header.root && keys.len() < self.min_keys() {
             return Err(format!(
                 "node {id} has {} keys, min is {}",
                 keys.len(),
@@ -747,7 +786,7 @@ impl<K: Ord + Clone, V> BTree<K, V> {
             }
         }
 
-        match node {
+        match &node {
             Node::Internal { keys, children } => {
                 if keys.is_empty() {
                     return Err(format!("internal node {id} has no keys"));
@@ -773,10 +812,7 @@ impl<K: Ord + Clone, V> BTree<K, V> {
                     )?;
                 }
             }
-            Node::Leaf { values, .. } => {
-                if values.len() != keys.len() {
-                    return Err(format!("leaf {id} has mismatched keys and values"));
-                }
+            Node::Leaf { .. } => {
                 match *leaf_depth {
                     None => *leaf_depth = Some(depth),
                     Some(d) if d != depth => {
@@ -790,93 +826,197 @@ impl<K: Ord + Clone, V> BTree<K, V> {
         Ok(())
     }
 
-    // ----- arena ---------------------------------------------------------
+    // ----- pages ---------------------------------------------------------
 
-    fn node(&self, id: NodeId) -> &Node<K, V> {
-        self.nodes[id].as_ref().expect("dangling node id")
+    /// Starts a new operation: clears the trace and the pool's event log.
+    fn begin(&mut self) {
+        self.trace.clear();
+        self.pool.clear_events();
     }
 
-    fn node_mut(&mut self, id: NodeId) -> &mut Node<K, V> {
-        self.nodes[id].as_mut().expect("dangling node id")
+    /// Reads a node through the buffer pool.
+    fn load(&mut self, id: NodeId) -> Result<Node<K, V>> {
+        Ok(Node::decode(&self.pool.read(id)?[..])?)
     }
 
-    fn alloc(&mut self, node: Node<K, V>) -> NodeId {
-        match self.free.pop() {
-            Some(id) => {
-                self.nodes[id] = Some(node);
-                id
-            }
-            None => {
-                self.nodes.push(Some(node));
-                self.nodes.len() - 1
-            }
-        }
+    /// Reads a node without touching the cache.
+    fn inspect(&mut self, id: NodeId) -> Result<Node<K, V>> {
+        Ok(Node::decode(&self.pool.peek(id)?[..])?)
     }
 
-    /// Frees a node and returns its contents.
-    fn release(&mut self, id: NodeId) -> Node<K, V> {
-        let node = self.take(id);
-        self.free.push(id);
-        node
+    fn store(&mut self, id: NodeId, node: &Node<K, V>) -> Result<()> {
+        Ok(self.pool.write(id, &node.encode())?)
     }
 
-    /// Temporarily moves a node out of the arena; pair with [`Self::put`].
-    fn take(&mut self, id: NodeId) -> Node<K, V> {
-        self.nodes[id].take().expect("dangling node id")
+    /// Puts `node` in a page from the free list, or in a new page.
+    fn alloc(&mut self, node: &Node<K, V>) -> Result<NodeId> {
+        let id = if self.header.free_head != 0 {
+            let id = self.header.free_head;
+            self.header.free_head = decode_free(&self.pool.read(id)?[..])?;
+            self.header.free_count -= 1;
+            id
+        } else {
+            self.pool.allocate()?
+        };
+        self.store(id, node)?;
+        Ok(id)
     }
 
-    fn put(&mut self, id: NodeId, node: Node<K, V>) {
-        self.nodes[id] = Some(node);
+    /// Puts page `id` on the free list.
+    fn release(&mut self, id: NodeId) -> Result<()> {
+        self.pool.write(id, &encode_free(self.header.free_head))?;
+        self.header.free_head = id;
+        self.header.free_count += 1;
+        Ok(())
     }
 
-    fn find_leaf(&mut self, key: &K) -> NodeId {
-        let mut id = self.root;
+    fn write_header(&mut self) -> Result<()> {
+        Ok(self.pool.write(HEADER_PAGE, &self.header.encode())?)
+    }
+
+    fn find_leaf(&mut self, key: &K) -> Result<(NodeId, Node<K, V>)> {
+        let mut id = self.header.root;
         loop {
             self.trace.push(Event::Visit { node: id });
-            match self.node(id) {
+            let node = self.load(id)?;
+            match &node {
                 Node::Internal { keys, children } => id = children[child_index(keys, key)],
-                Node::Leaf { .. } => return id,
+                Node::Leaf { .. } => return Ok((id, node)),
             }
         }
     }
+}
 
-    fn entry(&self, id: NodeId, i: usize) -> (&K, &V) {
-        let Node::Leaf { keys, values, .. } = self.node(id) else {
-            unreachable!("entry in an internal node")
-        };
-        (&keys[i], &values[i])
+impl<K, V, S: Storage> Drop for BTree<K, V, S> {
+    fn drop(&mut self) {
+        // Best effort, like `BufWriter`: call `flush` to observe errors.
+        if self.pool.write(HEADER_PAGE, &self.header.encode()).is_ok() {
+            let _ = self.pool.flush();
+        }
     }
 }
 
-/// Iterator over a tree's entries in key order. See [`BTree::iter`].
-pub struct Iter<'a, K, V> {
-    tree: &'a BTree<K, V>,
-    leaf: Option<NodeId>,
-    pos: usize,
+fn borrow_from_left<K: Clone, V>(separator: &mut K, left: &mut Node<K, V>, child: &mut Node<K, V>) {
+    match (left, child) {
+        (
+            Node::Leaf {
+                keys: lk,
+                values: lv,
+                ..
+            },
+            Node::Leaf {
+                keys: ck,
+                values: cv,
+                ..
+            },
+        ) => {
+            ck.insert(0, lk.pop().expect("lender has spare keys"));
+            cv.insert(0, lv.pop().expect("lender has spare values"));
+            *separator = ck[0].clone();
+        }
+        (
+            Node::Internal {
+                keys: lk,
+                children: lc,
+            },
+            Node::Internal {
+                keys: ck,
+                children: cc,
+            },
+        ) => {
+            // Rotate right through the parent.
+            let lent = lk.pop().expect("lender has spare keys");
+            ck.insert(0, mem::replace(separator, lent));
+            cc.insert(0, lc.pop().expect("lender has spare children"));
+        }
+        _ => unreachable!("siblings on different levels"),
+    }
 }
 
-impl<'a, K: Ord + Clone, V> Iterator for Iter<'a, K, V> {
-    type Item = (&'a K, &'a V);
-
-    fn next(&mut self) -> Option<Self::Item> {
-        loop {
-            let id = self.leaf?;
-            let Node::Leaf { keys, values, next } = self.tree.node(id) else {
-                unreachable!("leaf chain points at an internal node")
-            };
-            if self.pos < keys.len() {
-                self.pos += 1;
-                return Some((&keys[self.pos - 1], &values[self.pos - 1]));
-            }
-            self.leaf = *next;
-            self.pos = 0;
+fn borrow_from_right<K: Clone, V>(
+    separator: &mut K,
+    child: &mut Node<K, V>,
+    right: &mut Node<K, V>,
+) {
+    match (child, right) {
+        (
+            Node::Leaf {
+                keys: ck,
+                values: cv,
+                ..
+            },
+            Node::Leaf {
+                keys: rk,
+                values: rv,
+                ..
+            },
+        ) => {
+            ck.push(rk.remove(0));
+            cv.push(rv.remove(0));
+            *separator = rk[0].clone();
         }
+        (
+            Node::Internal {
+                keys: ck,
+                children: cc,
+            },
+            Node::Internal {
+                keys: rk,
+                children: rc,
+            },
+        ) => {
+            // Rotate left through the parent.
+            let lent = rk.remove(0);
+            ck.push(mem::replace(separator, lent));
+            cc.push(rc.remove(0));
+        }
+        _ => unreachable!("siblings on different levels"),
+    }
+}
+
+/// Appends `right` to `left`. For internal nodes the separator between them
+/// comes back down from the parent.
+fn merge_into<K, V>(left: &mut Node<K, V>, separator: K, right: Node<K, V>) {
+    match (left, right) {
+        (
+            Node::Leaf {
+                keys: lk,
+                values: lv,
+                next: ln,
+            },
+            Node::Leaf {
+                keys: rk,
+                values: rv,
+                next: rn,
+            },
+        ) => {
+            lk.extend(rk);
+            lv.extend(rv);
+            *ln = rn;
+        }
+        (
+            Node::Internal {
+                keys: lk,
+                children: lc,
+            },
+            Node::Internal {
+                keys: rk,
+                children: rc,
+            },
+        ) => {
+            lk.push(separator);
+            lk.extend(rk);
+            lc.extend(rc);
+        }
+        _ => unreachable!("siblings on different levels"),
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::buffer::PoolEvent;
+    use crate::test_util::temp_path;
     use std::collections::BTreeMap;
 
     /// Small deterministic PRNG so the tests need no dependencies.
@@ -895,58 +1035,65 @@ mod tests {
         }
     }
 
-    fn check(tree: &BTree<i32, i32>) {
+    fn check<V: Codec, S: Storage>(tree: &mut BTree<i32, V, S>) {
         if let Err(e) = tree.check_invariants() {
-            panic!("invariant violated: {e}\n{:#?}", tree.snapshot());
+            panic!("invariant violated: {e}\n{:#?}", tree.snapshot().unwrap());
         }
     }
 
+    fn tree(max_keys: usize) -> BTree<i32, i32> {
+        BTree::new(max_keys).unwrap()
+    }
+
     #[test]
-    fn rejects_tiny_nodes() {
-        assert_eq!(
-            BTree::<i32, i32>::new(2).unwrap_err(),
-            Error::MaxKeysTooSmall(2)
-        );
+    fn rejects_bad_node_sizes() {
+        for bad in [2, 256] {
+            assert!(matches!(
+                BTree::<i32, i32>::new(bad),
+                Err(Error::MaxKeysOutOfRange { got, .. }) if got == bad
+            ));
+        }
     }
 
     #[test]
     fn empty_tree() {
-        let mut t = BTree::<i32, i32>::new(4).unwrap();
+        let mut t = tree(4);
         assert!(t.is_empty());
-        assert_eq!(t.height(), 1);
-        assert_eq!(t.get(&1), None);
-        assert_eq!(t.remove(&1), None);
-        assert!(t.range(&0, &10).is_empty());
-        check(&t);
+        assert_eq!(t.height().unwrap(), 1);
+        assert_eq!(t.get(&1).unwrap(), None);
+        assert_eq!(t.remove(&1).unwrap(), None);
+        assert!(t.range(&0, &10).unwrap().is_empty());
+        assert_eq!(t.page_count(), 2, "header + root");
+        check(&mut t);
     }
 
     #[test]
     fn insert_get_update() {
-        let mut t = BTree::new(3).unwrap();
+        let mut t = tree(3);
         for k in 0..100 {
-            assert_eq!(t.insert(k, k * 10), None);
-            check(&t);
+            assert_eq!(t.insert(k, k * 10).unwrap(), None);
+            check(&mut t);
         }
         assert_eq!(t.len(), 100);
-        assert!(t.height() > 3);
+        assert!(t.height().unwrap() > 3);
         for k in 0..100 {
-            assert_eq!(t.get(&k), Some(&(k * 10)));
+            assert_eq!(t.get(&k).unwrap(), Some(k * 10));
         }
-        assert_eq!(t.insert(42, 0), Some(420));
-        assert_eq!(t.get(&42), Some(&0));
+        assert_eq!(t.insert(42, 0).unwrap(), Some(420));
+        assert_eq!(t.get(&42).unwrap(), Some(0));
         assert_eq!(t.len(), 100);
-        assert_eq!(t.get(&100), None);
+        assert_eq!(t.get(&100).unwrap(), None);
     }
 
     #[test]
     fn first_split_creates_root() {
-        let mut t = BTree::new(3).unwrap();
+        let mut t: BTree<i32, ()> = BTree::new(3).unwrap();
         for k in [10, 20, 30] {
-            t.insert(k, ());
+            t.insert(k, ()).unwrap();
         }
-        assert_eq!(t.height(), 1);
-        t.insert(40, ());
-        assert_eq!(t.height(), 2);
+        assert_eq!(t.height().unwrap(), 1);
+        t.insert(40, ()).unwrap();
+        assert_eq!(t.height().unwrap(), 2);
         assert!(matches!(t.trace().last(), Some(Event::NewRoot { .. })));
         assert!(t
             .trace()
@@ -955,19 +1102,26 @@ mod tests {
     }
 
     #[test]
-    fn lookups_visit_one_node_per_level() {
-        let mut t = BTree::new(4).unwrap();
+    fn lookups_read_one_page_per_level() {
+        let mut t: BTree<i32, ()> = BTree::new(4).unwrap();
         for k in 0..500 {
-            t.insert(k, ());
+            t.insert(k, ()).unwrap();
         }
-        let h = t.height();
-        t.get(&250);
+        let h = t.height().unwrap();
+        t.get(&250).unwrap();
         let visits = t
             .trace()
             .iter()
             .filter(|e| matches!(e, Event::Visit { .. }))
             .count();
         assert_eq!(visits, h);
+        let fetches = t
+            .pool()
+            .events()
+            .iter()
+            .filter(|e| !matches!(e, PoolEvent::Evict { .. }))
+            .count();
+        assert_eq!(fetches, h, "one page fetch per level");
         assert!(matches!(t.trace().last(), Some(Event::Found { .. })));
     }
 
@@ -981,16 +1135,16 @@ mod tests {
                 (0..n).map(|i| (i * 37) % n).collect(),
             ];
             for order in orders {
-                let mut t = BTree::new(max_keys).unwrap();
+                let mut t = tree(max_keys);
                 for k in 0..n {
-                    t.insert(k, k);
+                    t.insert(k, k).unwrap();
                 }
                 for &k in &order {
-                    assert_eq!(t.remove(&k), Some(k), "max_keys={max_keys}");
-                    check(&t);
+                    assert_eq!(t.remove(&k).unwrap(), Some(k), "max_keys={max_keys}");
+                    check(&mut t);
                 }
                 assert!(t.is_empty());
-                assert_eq!(t.height(), 1);
+                assert_eq!(t.height().unwrap(), 1);
                 assert_eq!(t.node_count(), 1);
             }
         }
@@ -998,13 +1152,13 @@ mod tests {
 
     #[test]
     fn deletes_shrink_the_tree() {
-        let mut t = BTree::new(3).unwrap();
+        let mut t = tree(3);
         for k in 0..50 {
-            t.insert(k, ());
+            t.insert(k, 0).unwrap();
         }
         let mut saw = (false, false);
         for k in 0..50 {
-            t.remove(&k);
+            t.remove(&k).unwrap();
             for e in t.trace() {
                 match e {
                     Event::Merge { .. } => saw.0 = true,
@@ -1017,53 +1171,175 @@ mod tests {
     }
 
     #[test]
-    fn range_scan() {
-        let mut t = BTree::new(3).unwrap();
-        for k in (0..100).step_by(2) {
-            t.insert(k, k);
+    fn freed_pages_are_reused() {
+        let mut t = tree(3);
+        for k in 0..300 {
+            t.insert(k, k).unwrap();
         }
-        let got: Vec<i32> = t.range(&11, &21).into_iter().map(|(k, _)| *k).collect();
+        let pages = t.page_count();
+        for k in 0..300 {
+            t.remove(&k).unwrap();
+        }
+        assert_eq!(t.page_count(), pages, "deleting never shrinks storage");
+        assert_eq!(t.free_pages() as usize, pages as usize - 2);
+        for k in 0..300 {
+            t.insert(k, k).unwrap();
+        }
+        assert_eq!(
+            t.page_count(),
+            pages,
+            "the free list was used instead of new pages"
+        );
+        check(&mut t);
+    }
+
+    #[test]
+    fn clear_frees_everything() {
+        let mut t = tree(3);
+        for k in 0..100 {
+            t.insert(k, k).unwrap();
+        }
+        t.clear().unwrap();
+        assert!(t.is_empty());
+        assert_eq!(t.node_count(), 1);
+        check(&mut t);
+        t.insert(1, 1).unwrap();
+        assert_eq!(t.get(&1).unwrap(), Some(1));
+    }
+
+    #[test]
+    fn range_scan() {
+        let mut t = tree(3);
+        for k in (0..100).step_by(2) {
+            t.insert(k, k).unwrap();
+        }
+        let got: Vec<i32> = t
+            .range(&11, &21)
+            .unwrap()
+            .into_iter()
+            .map(|(k, _)| k)
+            .collect();
         assert_eq!(got, vec![12, 14, 16, 18, 20]);
-        assert!(t.range(&50, &50).is_empty());
-        assert!(t.range(&60, &50).is_empty());
-        assert_eq!(t.range(&-5, &1000).len(), 50);
+        assert!(t.range(&50, &50).unwrap().is_empty());
+        assert!(t.range(&60, &50).unwrap().is_empty());
+        assert_eq!(t.range(&-5, &1000).unwrap().len(), 50);
+        assert_eq!(t.entries().unwrap().len(), 50);
+    }
+
+    #[test]
+    fn rejects_entries_that_could_overflow_a_page() {
+        let mut t: BTree<i32, String> = BTree::new(8).unwrap();
+        let max = t.max_entry_size();
+        let fits = "x".repeat(max - 4 - 2);
+        t.insert(1, fits).unwrap();
+        let too_big = "x".repeat(max - 4 - 1);
+        assert!(matches!(
+            t.insert(2, too_big),
+            Err(Error::EntryTooLarge { .. })
+        ));
+        assert_eq!(t.len(), 1);
+        // Fill nodes with maximum-size entries: every page must still fit.
+        for k in 0..200 {
+            t.insert(k, "y".repeat(max - 6)).unwrap();
+        }
+        check(&mut t);
+    }
+
+    #[test]
+    fn small_pool_evicts_and_writes_back() {
+        let mut t: BTree<i32, i32> = BTree::open(MemoryStorage::new(), 3, 2).unwrap();
+        for k in 0..100 {
+            t.insert(k, k).unwrap();
+        }
+        let stats = t.pool().stats();
+        assert!(stats.evictions > 0);
+        assert!(stats.disk_writes > 0);
+        t.get(&0).unwrap();
+        assert!(t
+            .pool()
+            .events()
+            .iter()
+            .any(|e| matches!(e, PoolEvent::Miss { .. })));
+        for k in 0..100 {
+            assert_eq!(t.get(&k).unwrap(), Some(k));
+        }
+        t.set_pool_frames(16).unwrap();
+        assert_eq!(t.pool().frame_count(), 16);
+        check(&mut t);
+    }
+
+    #[test]
+    fn persists_to_a_file() {
+        let path = temp_path("btree");
+        {
+            let mut t: BTree<i32, String, FileStorage> = BTree::open_file(&path, 4, 8).unwrap();
+            for k in 0..500 {
+                t.insert(k, format!("row {k}")).unwrap();
+            }
+            for k in (0..500).step_by(3) {
+                t.remove(&k).unwrap();
+            }
+            t.flush().unwrap();
+        }
+        {
+            // max_keys comes from the file, not from the argument.
+            let mut t: BTree<i32, String, FileStorage> = BTree::open_file(&path, 99, 8).unwrap();
+            assert_eq!(t.max_keys(), 4);
+            check(&mut t);
+            assert_eq!(t.len(), 500 - 167);
+            assert_eq!(t.get(&1).unwrap().as_deref(), Some("row 1"));
+            assert_eq!(t.get(&3).unwrap(), None);
+            t.insert(3, "back".into()).unwrap();
+            // No explicit flush: dropping the tree flushes it.
+        }
+        let mut t: BTree<i32, String, FileStorage> = BTree::open_file(&path, 4, 8).unwrap();
+        assert_eq!(t.get(&3).unwrap().as_deref(), Some("back"));
+        check(&mut t);
+        drop(t);
+        std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn refuses_foreign_files() {
+        let path = temp_path("foreign");
+        std::fs::write(&path, vec![0u8; PAGE_SIZE]).unwrap();
+        assert!(matches!(
+            BTree::<i32, i32, _>::open_file(&path, 4, 8),
+            Err(Error::NotADatabase)
+        ));
+        std::fs::remove_file(path).unwrap();
     }
 
     #[test]
     fn matches_std_btreemap_under_random_operations() {
-        for max_keys in 3..=8 {
-            let mut rng = XorShift(0x9E37_79B9_7F4A_7C15 ^ max_keys as u64);
-            let mut tree = BTree::new(max_keys).unwrap();
+        for (max_keys, frames) in [(3, 1), (3, 4), (4, 64), (5, 3), (8, 2), (8, 64)] {
+            let mut rng = XorShift(0x9E37_79B9_7F4A_7C15 ^ (max_keys * 31 + frames) as u64);
+            let mut tree: BTree<i32, i32> =
+                BTree::open(MemoryStorage::new(), max_keys, frames).unwrap();
             let mut model = BTreeMap::new();
             for step in 0..4000 {
                 let key = rng.below(300) as i32;
                 match rng.below(10) {
                     0..=4 => {
                         let value = rng.next() as i32;
-                        assert_eq!(tree.insert(key, value), model.insert(key, value));
+                        assert_eq!(tree.insert(key, value).unwrap(), model.insert(key, value));
                     }
-                    5..=7 => assert_eq!(tree.remove(&key), model.remove(&key)),
-                    8 => assert_eq!(tree.get(&key), model.get(&key)),
+                    5..=7 => assert_eq!(tree.remove(&key).unwrap(), model.remove(&key)),
+                    8 => assert_eq!(tree.get(&key).unwrap(), model.get(&key).copied()),
                     _ => {
                         let hi = key + rng.below(40) as i32;
-                        let got: Vec<_> = tree
-                            .range(&key, &hi)
-                            .into_iter()
-                            .map(|(k, v)| (*k, *v))
-                            .collect();
                         let want: Vec<_> = model.range(key..hi).map(|(k, v)| (*k, *v)).collect();
-                        assert_eq!(got, want);
+                        assert_eq!(tree.range(&key, &hi).unwrap(), want);
                     }
                 }
                 assert_eq!(tree.len(), model.len());
                 if step % 50 == 0 {
-                    check(&tree);
+                    check(&mut tree);
                 }
             }
-            check(&tree);
-            let all: Vec<_> = tree.iter().map(|(k, v)| (*k, *v)).collect();
+            check(&mut tree);
             let want: Vec<_> = model.into_iter().collect();
-            assert_eq!(all, want);
+            assert_eq!(tree.entries().unwrap(), want);
         }
     }
 }

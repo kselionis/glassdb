@@ -1,8 +1,10 @@
 import { useCallback, useEffect, useMemo, useRef, useState, type KeyboardEvent as ReactKeyboardEvent } from "react";
 import { GlassTree } from "./pkg/glassdb";
 import { TreeView } from "./TreeView";
+import { BufferPoolView } from "./BufferPoolView";
+import { PageInspector } from "./PageInspector";
 import { narrate, rolesOf, summarise } from "./narrate";
-import { READ_ONLY_EVENTS, type Op, type Role, type Snapshot, type TraceEvent } from "./types";
+import { READ_ONLY_EVENTS, type Op, type Pool, type Role, type Snapshot, type TraceEvent } from "./types";
 
 const I32_MIN = -2147483648;
 const I32_MAX = 2147483647;
@@ -15,19 +17,29 @@ const parseKey = (s: string): number | null => {
   return s.trim() !== "" && Number.isInteger(n) && n >= I32_MIN && n <= I32_MAX ? n : null;
 };
 
-const readSnap = (t: GlassTree): Snapshot => JSON.parse(t.snapshot());
+const POOL_SIZES = [1, 2, 4, 8, 16, 64];
 
-function buildTree(maxKeys: number, entries: [number, string][]) {
-  const t = new GlassTree(maxKeys);
+const readSnap = (t: GlassTree): Snapshot => JSON.parse(t.snapshot());
+const readPool = (t: GlassTree): Pool => JSON.parse(t.pool());
+const message = (e: unknown) => (e instanceof Error ? e.message : String(e));
+
+/** Builds a tree holding `entries`, then empties its cache so the next operation starts cold. */
+function buildTree(maxKeys: number, frames: number, entries: [number, string][]) {
+  const t = new GlassTree(maxKeys, frames);
   for (const [k, v] of entries) t.insert(k, v);
+  t.setPoolFrames(frames);
+  t.resetPoolStats();
   return t;
 }
 
 export default function App() {
   const tree = useRef<GlassTree>(null as unknown as GlassTree);
-  if (!tree.current) tree.current = buildTree(3, SEED.map((k) => [k, `row-${k}`]));
+  if (!tree.current) tree.current = buildTree(3, 4, SEED.map((k) => [k, `row-${k}`]));
 
   const [snap, setSnap] = useState<Snapshot>(() => readSnap(tree.current));
+  const [pool, setPool] = useState<Pool>(() => readPool(tree.current));
+  const [frames, setFrames] = useState(4);
+  const [selected, setSelected] = useState<number | null>(null);
   const [before, setBefore] = useState<Snapshot>(snap);
   const [trace, setTrace] = useState<TraceEvent[]>([]);
   const [op, setOp] = useState<Op | null>(null);
@@ -88,6 +100,14 @@ export default function App() {
     setLines((ls) => [{ id: ++lineId.current, cmd, result, detail, ok }, ...ls].slice(0, 40));
 
   const run = (next: Op) => {
+    try {
+      execute(next);
+    } catch (e) {
+      setError(message(e));
+    }
+  };
+
+  const execute = (next: Op) => {
     const t = tree.current;
     const prev = snap;
     let cmd = "";
@@ -125,6 +145,7 @@ export default function App() {
     const after = readSnap(t);
     setBefore(prev);
     setSnap(after);
+    setPool(readPool(t));
     setTrace(tr);
     setOp(next);
     setStep(animate ? 0 : tr.length - 1);
@@ -145,6 +166,8 @@ export default function App() {
     const s = readSnap(t);
     setSnap(s);
     setBefore(s);
+    setPool(readPool(t));
+    setSelected(null);
     setTrace([]);
     setOp(null);
     setStep(0);
@@ -153,26 +176,44 @@ export default function App() {
     log(cmd, "ok", detail);
   };
 
-  const allEntries = (): [number, string][] => JSON.parse(tree.current.range(I32_MIN, I32_MAX));
+  const allEntries = (): [number, string][] => JSON.parse(tree.current.entries());
 
   const changeMaxKeys = (m: number) => {
     const rows = allEntries();
-    replaceTree(buildTree(m, rows), `set max_keys = ${m}`, `rebuilt ${rows.length} keys`);
+    replaceTree(buildTree(m, frames, rows), `set max_keys = ${m}`, `rebuilt ${rows.length} keys`);
+  };
+
+  const changeFrames = (n: number) => {
+    tree.current.setPoolFrames(n);
+    tree.current.resetPoolStats();
+    setFrames(n);
+    setPool(readPool(tree.current));
+    log(`set pool frames = ${n}`, "ok", "cache flushed and emptied");
   };
 
   const insertRandom = (count: number) => {
     const rows = allEntries();
-    const t = buildTree(snap.maxKeys, rows);
+    const t = new GlassTree(snap.maxKeys, frames);
+    for (const [k, v] of rows) t.insert(k, v);
     const added: number[] = [];
     while (added.length < count) {
       const k = Math.floor(Math.random() * 100);
       if (t.insert(k, `row-${k}`) === undefined) added.push(k);
       if (t.len >= 100) break;
     }
+    t.setPoolFrames(frames);
+    t.resetPoolStats();
     replaceTree(t, `insert ${added.length} random`, added.join(", "));
   };
 
-  const reset = () => replaceTree(new GlassTree(snap.maxKeys), "reset", "empty tree");
+  const reset = () => replaceTree(buildTree(snap.maxKeys, frames, []), "reset", "empty tree");
+
+  const cached = useMemo(
+    () => new Map(pool.frames.filter((f) => f.page !== null).map((f) => [f.page!, f.dirty])),
+    [pool],
+  );
+  // Peeking at a page never touches the cache, so this is safe during render.
+  const pageBytes = selected !== null && selected < snap.pageCount ? tree.current.pageBytes(selected) : null;
 
   // ----- keyboard ---------------------------------------------------------
 
@@ -212,7 +253,7 @@ export default function App() {
           </svg>
           <div>
             <h1>GlassDB</h1>
-            <p>A database you can see through. This is its B+tree storage engine, written in Rust and running in your browser via WebAssembly.</p>
+            <p>A database you can see through. This is its storage engine: a B+tree whose nodes are 4 KiB pages behind an LRU buffer pool, written in Rust and running in your browser via WebAssembly.</p>
           </div>
         </div>
         <dl className="stats">
@@ -220,6 +261,7 @@ export default function App() {
           <div><dt>height</dt><dd>{snap.height}</dd></div>
           <div><dt>nodes</dt><dd>{snap.nodes.length}</dd></div>
           <div><dt>keys / node</dt><dd>{snap.minKeys}–{snap.maxKeys}</dd></div>
+          <div title={`${snap.pageCount} pages × 4 KiB, including the header page and ${snap.freePages} free pages`}><dt>pages</dt><dd>{snap.pageCount}</dd></div>
         </dl>
       </header>
 
@@ -260,6 +302,14 @@ export default function App() {
                 ))}
               </select>
             </label>
+            <label className="field">
+              <span>Buffer pool frames</span>
+              <select value={frames} onChange={(e) => changeFrames(Number(e.target.value))}>
+                {POOL_SIZES.map((n) => (
+                  <option key={n} value={n}>{n}</option>
+                ))}
+              </select>
+            </label>
             <div className="row buttons">
               <button onClick={() => insertRandom(10)}>+10 random</button>
               <button onClick={reset}>Reset</button>
@@ -287,12 +337,24 @@ export default function App() {
               <li><i className="sw hit" /> found / written</li>
               <li><i className="sw change" /> split · merge · new root</li>
               <li><i className="sw borrow" /> borrow from sibling</li>
+              <li><i className="dot" /> page is in the buffer pool</li>
+              <li><i className="dot dirty" /> …and dirty: not yet written back</li>
             </ul>
           </section>
         </aside>
 
         <section className="canvas panel">
-          <TreeView snap={shown} roles={roles} path={path} touched={touched} isKeyLit={isKeyLit} />
+          <TreeView
+            snap={shown}
+            roles={roles}
+            path={path}
+            touched={touched}
+            isKeyLit={isKeyLit}
+            cached={cached}
+            selected={selected}
+            onSelect={(id) => setSelected((s) => (s === id ? null : id))}
+          />
+          <BufferPoolView pool={pool} onSelect={setSelected} />
           <div className="console" aria-live="polite">
             {lines.length === 0 && <div className="hint">Insert a key and watch the leaves split. Try 22, then 23 and 24.</div>}
             {lines.map((l) => (
@@ -319,8 +381,11 @@ export default function App() {
               </div>
             )}
           </div>
+          {selected !== null && pageBytes && (
+            <PageInspector page={selected} bytes={pageBytes} onClose={() => setSelected(null)} />
+          )}
           {trace.length === 0 ? (
-            <p className="muted">Run an operation to see every step the engine takes. Use ← → to step through.</p>
+            <p className="muted">Run an operation to see every step the engine takes. Use ← → to step through. Click a node to see the bytes of its page.</p>
           ) : (
             <ol>
               {trace.map((e, i) => (
@@ -335,6 +400,12 @@ export default function App() {
             <p>Every node holds between {snap.minKeys} and {snap.maxKeys} keys (the root may hold fewer). Internal nodes only route: a separator <code>s</code> sends smaller keys left and keys ≥ <code>s</code> right. Rows live in the leaves, which are chained so range scans just walk sideways.</p>
             <p>Insert past {snap.maxKeys} keys and a node <b>splits</b>, pushing a separator up. When the root splits the tree grows a level, so every leaf always stays at the same depth. Delete below {snap.minKeys} and a node <b>borrows</b> from a sibling or <b>merges</b> with one.</p>
             <p>That is why a lookup in a billion rows reads only a handful of nodes: the height grows logarithmically.</p>
+          </details>
+          <details className="explainer">
+            <summary>Pages and the buffer pool</summary>
+            <p>Each node is stored in its own 4 KiB <b>page</b>, the unit a disk reads and writes. Page 0 holds the header (root page, free list, entry count). Click any node to see its bytes.</p>
+            <p>Disks are slow, so pages are cached in a fixed number of memory <b>frames</b>. A <b>hit</b> finds the page already cached; a <b>miss</b> reads it from disk. When every frame is taken the least recently used page is <b>evicted</b>, and if it was changed (<b>dirty</b>) it is written back first.</p>
+            <p>Try 1 frame, then 16: same tree, very different I/O. Pages freed by merges go on a <b>free list</b> and are reused before the file grows.</p>
           </details>
         </aside>
       </main>
