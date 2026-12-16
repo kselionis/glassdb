@@ -1658,7 +1658,7 @@ mod tests {
     #[test]
     fn survives_a_failure_of_any_io_operation() {
         for sticky in [false, true] {
-            for n in 0.. {
+            for n in 0..=u32::MAX {
                 let fuse = Rc::new(Fuse {
                     left: Cell::new(None),
                     sticky,

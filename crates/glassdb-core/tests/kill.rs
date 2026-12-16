@@ -22,7 +22,7 @@ fn writer() {
         return;
     };
     let mut db = open(&path.into());
-    for key in db.len() as i32.. {
+    for key in db.len() as i32..=i32::MAX {
         db.insert(key, format!("row {key}")).unwrap();
         // Not `println!`, which the test harness captures.
         writeln!(std::io::stdout(), "\nconfirmed {key}").unwrap();
