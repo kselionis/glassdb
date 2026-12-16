@@ -8,22 +8,33 @@
 //! Layers, bottom to top:
 //!
 //! 1. [`storage`]: an array of 4 KiB pages, in memory or in a file.
-//! 2. [`buffer`]: an LRU cache of pages with dirty tracking and write-back.
-//! 3. [`node`] and [`codec`]: the byte layout of tree nodes inside a page.
-//! 4. [`btree`]: a B+tree whose nodes are pages.
+//! 2. [`wal`]: a write-ahead log (on top of [`log`]) that makes groups of page
+//!    writes atomic and durable.
+//! 3. [`buffer`]: an LRU cache of pages with dirty tracking and write-back.
+//! 4. [`node`] and [`codec`]: the byte layout of tree nodes inside a page.
+//! 5. [`btree`]: a B+tree whose nodes are pages.
 
 pub mod btree;
 pub mod buffer;
 pub mod codec;
 pub mod error;
+pub mod log;
 pub mod node;
 pub mod storage;
+pub mod wal;
 
-pub use btree::{BTree, Event, NodeId, NodeKind, NodeView, MAX_MAX_KEYS, MIN_MAX_KEYS};
+pub use btree::{BTree, Event, FileBTree, NodeId, NodeKind, NodeView, MAX_MAX_KEYS, MIN_MAX_KEYS};
 pub use buffer::{BufferPool, FrameView, PoolEvent, PoolStats};
 pub use codec::Codec;
 pub use error::{Error, Result};
+pub use log::{FileLog, Log, MemoryLog};
 pub use storage::{FileStorage, MemoryStorage, PageId, Storage, PAGE_SIZE};
+pub use wal::{LogRecord, RecordKind, RecoveryReport, Wal};
+
+/// Compiles the examples in the README.
+#[cfg(doctest)]
+#[doc = include_str!("../../../README.md")]
+struct Readme;
 
 #[cfg(test)]
 pub(crate) mod test_util {

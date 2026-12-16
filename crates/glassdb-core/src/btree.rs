@@ -13,16 +13,23 @@
 //! Every node lives in its own page (see [`crate::node`] for the byte
 //! layout), and every node access goes through the [`BufferPool`]. A node id
 //! *is* a page number. Freed pages go on a free list and are reused.
+//!
+//! Below the pool sits the write-ahead log ([`crate::wal`]). Every insert and
+//! remove is a transaction: all the pages it changed become durable together,
+//! or none of them do.
 
 use std::marker::PhantomData;
 use std::mem;
+use std::panic::{catch_unwind, resume_unwind, AssertUnwindSafe};
 use std::path::Path;
 
 use crate::buffer::BufferPool;
 use crate::codec::Codec;
 use crate::error::{Error, Result};
+use crate::log::{FileLog, Log, MemoryLog};
 use crate::node::{decode_free, encode_free, Header, Node, NODE_HEADER_LEN};
 use crate::storage::{FileStorage, MemoryStorage, PageId, Storage, PAGE_SIZE};
+use crate::wal::Wal;
 
 /// A node's id, which is the number of the page it lives in.
 pub type NodeId = PageId;
@@ -37,6 +44,9 @@ pub const MAX_MAX_KEYS: usize = 255;
 
 /// Buffer pool size used by [`BTree::new`].
 pub const DEFAULT_POOL_FRAMES: usize = 64;
+
+/// Log size in bytes that triggers a checkpoint by default.
+pub const DEFAULT_AUTO_CHECKPOINT: u64 = 1 << 20;
 
 const HEADER_PAGE: PageId = 0;
 
@@ -78,6 +88,9 @@ pub enum Event<K> {
     RootCollapsed { old: NodeId, new: NodeId },
     /// A range scan read this leaf.
     ScanLeaf { node: NodeId },
+    /// The `pages` changed pages were logged, followed by commit record
+    /// `lsn`, and the log was synced.
+    Commit { lsn: u64, pages: usize },
 }
 
 /// Whether a node is internal or a leaf.
@@ -103,15 +116,23 @@ pub struct NodeView<K> {
 /// A B+tree map from `K` to `V`, stored in pages of `S`, that records a
 /// trace of every operation.
 ///
-/// Changes reach storage when pages are evicted from the buffer pool or when
-/// [`BTree::flush`] runs. Dropping the tree flushes it, ignoring errors; call
-/// `flush` yourself to see them.
-pub struct BTree<K, V, S: Storage = MemoryStorage> {
-    pool: BufferPool<S>,
+/// When a call that changes the tree returns `Ok`, the change is durable: it
+/// is in the write-ahead log and will be there after a crash. There is no
+/// need to close a tree. [`BTree::checkpoint`] moves logged changes into the
+/// data file; it runs by itself when the log grows large.
+pub struct BTree<K, V, S = MemoryStorage, L = MemoryLog> {
+    pool: BufferPool<Wal<S, L>>,
     header: Header,
     trace: Vec<Event<K>>,
+    in_transaction: bool,
+    /// An operation of the current transaction failed half-way.
+    failed: bool,
+    auto_checkpoint: Option<u64>,
     _values: PhantomData<fn() -> V>,
 }
+
+/// A [`BTree`] stored in files.
+pub type FileBTree<K, V> = BTree<K, V, FileStorage, FileLog>;
 
 /// A node that split: the separator to push up and the new right sibling.
 type Split<K> = Option<(K, NodeId)>;
@@ -128,35 +149,55 @@ fn child_index<K: Ord>(keys: &[K], key: &K) -> usize {
     keys.partition_point(|k| k <= key)
 }
 
-impl<K: Codec + Ord + Clone, V: Codec> BTree<K, V, MemoryStorage> {
+impl<K: Codec + Ord + Clone, V: Codec> BTree<K, V> {
     /// Creates an empty in-memory tree whose nodes hold at most `max_keys`
     /// keys.
     pub fn new(max_keys: usize) -> Result<Self> {
-        Self::open(MemoryStorage::new(), max_keys, DEFAULT_POOL_FRAMES)
+        Self::open(
+            MemoryStorage::new(),
+            MemoryLog::new(),
+            max_keys,
+            DEFAULT_POOL_FRAMES,
+        )
     }
 }
 
-impl<K: Codec + Ord + Clone, V: Codec> BTree<K, V, FileStorage> {
-    /// Opens the tree in the file at `path`, creating it if needed.
+impl<K: Codec + Ord + Clone, V: Codec> FileBTree<K, V> {
+    /// Opens the tree in the file at `path`, creating it if needed. Its
+    /// write-ahead log is next to it, in `<path>-wal`; until a checkpoint the
+    /// two files belong together.
     pub fn open_file(path: impl AsRef<Path>, max_keys: usize, pool_frames: usize) -> Result<Self> {
-        Self::open(FileStorage::open(path)?, max_keys, pool_frames)
+        let path = path.as_ref();
+        let mut log_path = path.as_os_str().to_owned();
+        log_path.push("-wal");
+        let storage = FileStorage::open(path)?;
+        let log = FileLog::open(log_path)?;
+        // On Unix a new file's directory entry needs its own sync.
+        #[cfg(unix)]
+        {
+            let dir = path.parent().filter(|p| !p.as_os_str().is_empty());
+            std::fs::File::open(dir.unwrap_or(Path::new(".")))?.sync_all()?;
+        }
+        Self::open(storage, log, max_keys, pool_frames)
     }
 }
 
-impl<K: Codec + Ord + Clone, V: Codec, S: Storage> BTree<K, V, S> {
+impl<K: Codec + Ord + Clone, V: Codec, S: Storage, L: Log> BTree<K, V, S, L> {
     /// Opens the tree stored in `storage` with a pool of `pool_frames`
-    /// frames. Empty storage gets a new tree with nodes of at most `max_keys`
-    /// keys; otherwise `max_keys` is read from the header.
-    pub fn open(storage: S, max_keys: usize, pool_frames: usize) -> Result<Self> {
-        let mut pool = BufferPool::new(storage, pool_frames);
-        let header = if pool.page_count() == 0 {
-            if !(MIN_MAX_KEYS..=MAX_MAX_KEYS).contains(&max_keys) {
-                return Err(Error::MaxKeysOutOfRange {
-                    got: max_keys,
-                    min: MIN_MAX_KEYS,
-                    max: MAX_MAX_KEYS,
-                });
-            }
+    /// frames, first recovering whatever `log` holds. Empty storage gets a
+    /// new tree with nodes of at most `max_keys` keys; otherwise `max_keys`
+    /// is read from the header.
+    pub fn open(storage: S, log: L, max_keys: usize, pool_frames: usize) -> Result<Self> {
+        let is_new = storage.page_count() == 0;
+        if is_new && !(MIN_MAX_KEYS..=MAX_MAX_KEYS).contains(&max_keys) {
+            return Err(Error::MaxKeysOutOfRange {
+                got: max_keys,
+                min: MIN_MAX_KEYS,
+                max: MAX_MAX_KEYS,
+            });
+        }
+        let mut pool = BufferPool::new(Wal::open(storage, log)?, pool_frames);
+        let header = if is_new {
             let header_page = pool.allocate()?;
             let root = pool.allocate()?;
             debug_assert_eq!((header_page, root), (HEADER_PAGE, 1));
@@ -168,8 +209,12 @@ impl<K: Codec + Ord + Clone, V: Codec, S: Storage> BTree<K, V, S> {
                 len: 0,
             };
             pool.write(root, &Node::<K, V>::empty_leaf().encode())?;
-            pool.write(HEADER_PAGE, &header.encode())?;
-            pool.flush()?;
+            pool.write_back()?;
+            let wal = pool.storage_mut();
+            write_header(wal, &header)?;
+            wal.commit()?;
+            // `Wal::open` relies on new databases being checkpointed.
+            wal.checkpoint()?;
             header
         } else {
             Header::decode(&pool.peek(HEADER_PAGE)?[..])?.ok_or(Error::NotADatabase)?
@@ -180,6 +225,9 @@ impl<K: Codec + Ord + Clone, V: Codec, S: Storage> BTree<K, V, S> {
             pool,
             header,
             trace: Vec::new(),
+            in_transaction: false,
+            failed: false,
+            auto_checkpoint: Some(DEFAULT_AUTO_CHECKPOINT),
             _values: PhantomData,
         })
     }
@@ -231,13 +279,17 @@ impl<K: Codec + Ord + Clone, V: Codec, S: Storage> BTree<K, V, S> {
     }
 
     /// The buffer pool, for its statistics, frames and events.
-    pub fn pool(&self) -> &BufferPool<S> {
+    pub fn pool(&self) -> &BufferPool<Wal<S, L>> {
         &self.pool
     }
 
-    /// Flushes and replaces the buffer pool with one of `frames` frames.
+    /// The write-ahead log, for its records and recovery report.
+    pub fn wal(&self) -> &Wal<S, L> {
+        self.pool.storage()
+    }
+
+    /// Replaces the buffer pool with an empty one of `frames` frames.
     pub fn set_pool_frames(&mut self, frames: usize) -> Result<()> {
-        self.write_header()?;
         self.pool.resize(frames)?;
         self.pool.clear_events();
         Ok(())
@@ -253,12 +305,96 @@ impl<K: Codec + Ord + Clone, V: Codec, S: Storage> BTree<K, V, S> {
         &self.trace
     }
 
-    /// Writes the header and every dirty page to storage and syncs it.
-    pub fn flush(&mut self) -> Result<()> {
-        self.write_header()?;
-        self.pool.flush()?;
+    // ----- transactions --------------------------------------------------
+
+    /// Runs `f` as one transaction: everything it changes becomes durable
+    /// together when it returns `Ok`, with a single sync. If it returns `Err`
+    /// or panics, all of it is undone.
+    ///
+    /// If an insert or remove fails for a reason such as an I/O error, the
+    /// transaction is rolled back even if `f` ignores that error.
+    pub fn transaction<T>(&mut self, f: impl FnOnce(&mut Self) -> Result<T>) -> Result<T> {
+        if self.in_transaction {
+            return self.atomically(f);
+        }
+        let mut panic = None;
+        let result = self.atomically(|tree| {
+            tree.in_transaction = true;
+            tree.failed = false;
+            let result = catch_unwind(AssertUnwindSafe(|| f(tree)));
+            tree.in_transaction = false;
+            match result {
+                Ok(Ok(_)) if tree.failed => Err(Error::TransactionAborted),
+                Ok(result) => result,
+                Err(payload) => {
+                    panic = Some(payload);
+                    Err(Error::TransactionAborted)
+                }
+            }
+        });
+        if let Some(payload) = panic {
+            resume_unwind(payload);
+        }
+        result
+    }
+
+    /// Runs `f` and commits, or rolls back if either fails. Inside a
+    /// transaction the commit is left to the transaction.
+    fn atomically<T>(&mut self, f: impl FnOnce(&mut Self) -> Result<T>) -> Result<T> {
+        if self.in_transaction {
+            let result = f(self);
+            self.failed |= result.is_err();
+            return result;
+        }
+        let before = self.header;
+        let result = f(self).and_then(|value| {
+            self.commit(&before)?;
+            Ok(value)
+        });
+        if result.is_err() {
+            self.header = before;
+            self.pool.discard();
+            self.pool.storage_mut().rollback();
+        } else if self
+            .auto_checkpoint
+            .is_some_and(|limit| self.wal().log_len() >= limit)
+        {
+            // The change is already durable, so this is not its problem. The
+            // next commit tries again.
+            let _ = self.pool.storage_mut().checkpoint();
+        }
+        result
+    }
+
+    fn commit(&mut self, before: &Header) -> Result<()> {
+        self.pool.write_back()?;
+        let wal = self.pool.storage_mut();
+        if self.header != *before {
+            write_header(wal, &self.header)?;
+        }
+        if let Some(info) = wal.commit()? {
+            self.trace.push(Event::Commit {
+                lsn: info.lsn,
+                pages: info.pages,
+            });
+        }
         Ok(())
     }
+
+    /// Copies every logged change into the data file and empties the log.
+    pub fn checkpoint(&mut self) -> Result<()> {
+        if self.in_transaction {
+            return Err(Error::InTransaction);
+        }
+        Ok(self.pool.storage_mut().checkpoint()?)
+    }
+
+    /// Checkpoint automatically once the log reaches `bytes`, or never.
+    pub fn set_auto_checkpoint(&mut self, bytes: Option<u64>) {
+        self.auto_checkpoint = bytes;
+    }
+
+    // ----- inspection of the whole tree ----------------------------------
 
     /// Number of levels, counting the leaves. An empty tree has height 1.
     pub fn height(&mut self) -> Result<usize> {
@@ -274,14 +410,17 @@ impl<K: Codec + Ord + Clone, V: Codec, S: Storage> BTree<K, V, S> {
     /// Removes every entry, freeing every page but the root's.
     pub fn clear(&mut self) -> Result<()> {
         self.begin();
-        let ids: Vec<NodeId> = self.snapshot()?.into_iter().map(|n| n.id).collect();
-        for id in ids {
-            self.release(id)?;
-        }
-        self.header.root = self.alloc(&Node::empty_leaf())?;
-        self.header.len = 0;
-        self.pool.clear_events();
-        Ok(())
+        self.atomically(|tree| {
+            // Uncommitted changes are visible to `snapshot`, which peeks
+            // through the pool.
+            let ids: Vec<NodeId> = tree.snapshot()?.into_iter().map(|n| n.id).collect();
+            for id in ids {
+                tree.release(id)?;
+            }
+            tree.header.root = tree.alloc(&Node::empty_leaf())?;
+            tree.header.len = 0;
+            Ok(())
+        })
     }
 
     // ----- lookups -------------------------------------------------------
@@ -380,6 +519,10 @@ impl<K: Codec + Ord + Clone, V: Codec, S: Storage> BTree<K, V, S> {
                 max: self.max_entry_size(),
             });
         }
+        self.atomically(|tree| tree.insert_at_root(key, value))
+    }
+
+    fn insert_at_root(&mut self, key: K, value: V) -> Result<Option<V>> {
         let root = self.header.root;
         let (old, split) = self.insert_into(root, key, value)?;
         if let Some((separator, right)) = split {
@@ -504,6 +647,10 @@ impl<K: Codec + Ord + Clone, V: Codec, S: Storage> BTree<K, V, S> {
     /// Removes `key`, returning its value if it was present.
     pub fn remove(&mut self, key: &K) -> Result<Option<V>> {
         self.begin();
+        self.atomically(|tree| tree.remove_at_root(key))
+    }
+
+    fn remove_at_root(&mut self, key: &K) -> Result<Option<V>> {
         let root = self.header.root;
         let Some(removed) = self.remove_from(root, key)? else {
             return Ok(None);
@@ -870,10 +1017,6 @@ impl<K: Codec + Ord + Clone, V: Codec, S: Storage> BTree<K, V, S> {
         Ok(())
     }
 
-    fn write_header(&mut self) -> Result<()> {
-        Ok(self.pool.write(HEADER_PAGE, &self.header.encode())?)
-    }
-
     fn find_leaf(&mut self, key: &K) -> Result<(NodeId, Node<K, V>)> {
         let mut id = self.header.root;
         loop {
@@ -887,13 +1030,13 @@ impl<K: Codec + Ord + Clone, V: Codec, S: Storage> BTree<K, V, S> {
     }
 }
 
-impl<K, V, S: Storage> Drop for BTree<K, V, S> {
-    fn drop(&mut self) {
-        // Best effort, like `BufWriter`: call `flush` to observe errors.
-        if self.pool.write(HEADER_PAGE, &self.header.encode()).is_ok() {
-            let _ = self.pool.flush();
-        }
-    }
+/// Writes the header straight to the log: it is kept in memory anyway, so it
+/// would only waste a frame.
+fn write_header<S: Storage, L: Log>(wal: &mut Wal<S, L>, header: &Header) -> Result<()> {
+    let mut page = [0; PAGE_SIZE];
+    let bytes = header.encode();
+    page[..bytes.len()].copy_from_slice(&bytes);
+    Ok(wal.write_page(HEADER_PAGE, &page)?)
 }
 
 fn borrow_from_left<K: Clone, V>(separator: &mut K, left: &mut Node<K, V>, child: &mut Node<K, V>) {
@@ -1016,8 +1159,13 @@ fn merge_into<K, V>(left: &mut Node<K, V>, separator: K, right: Node<K, V>) {
 mod tests {
     use super::*;
     use crate::buffer::PoolEvent;
+    use crate::storage::Page;
     use crate::test_util::temp_path;
+    use crate::wal::RecordKind;
+    use std::cell::Cell;
     use std::collections::BTreeMap;
+    use std::io;
+    use std::rc::Rc;
 
     /// Small deterministic PRNG so the tests need no dependencies.
     struct XorShift(u64);
@@ -1035,10 +1183,15 @@ mod tests {
         }
     }
 
-    fn check<V: Codec, S: Storage>(tree: &mut BTree<i32, V, S>) {
+    fn check<V: Codec, S: Storage, L: Log>(tree: &mut BTree<i32, V, S, L>) {
         if let Err(e) = tree.check_invariants() {
             panic!("invariant violated: {e}\n{:#?}", tree.snapshot().unwrap());
         }
+    }
+
+    fn remove_db(path: &Path) {
+        std::fs::remove_file(path).unwrap();
+        std::fs::remove_file(format!("{}-wal", path.display())).unwrap();
     }
 
     fn tree(max_keys: usize) -> BTree<i32, i32> {
@@ -1094,7 +1247,7 @@ mod tests {
         assert_eq!(t.height().unwrap(), 1);
         t.insert(40, ()).unwrap();
         assert_eq!(t.height().unwrap(), 2);
-        assert!(matches!(t.trace().last(), Some(Event::NewRoot { .. })));
+        assert!(t.trace().iter().any(|e| matches!(e, Event::NewRoot { .. })));
         assert!(t
             .trace()
             .iter()
@@ -1247,7 +1400,8 @@ mod tests {
 
     #[test]
     fn small_pool_evicts_and_writes_back() {
-        let mut t: BTree<i32, i32> = BTree::open(MemoryStorage::new(), 3, 2).unwrap();
+        let mut t: BTree<i32, i32> =
+            BTree::open(MemoryStorage::new(), MemoryLog::new(), 3, 2).unwrap();
         for k in 0..100 {
             t.insert(k, k).unwrap();
         }
@@ -1272,31 +1426,31 @@ mod tests {
     fn persists_to_a_file() {
         let path = temp_path("btree");
         {
-            let mut t: BTree<i32, String, FileStorage> = BTree::open_file(&path, 4, 8).unwrap();
+            let mut t: FileBTree<i32, String> = BTree::open_file(&path, 4, 8).unwrap();
             for k in 0..500 {
                 t.insert(k, format!("row {k}")).unwrap();
             }
             for k in (0..500).step_by(3) {
                 t.remove(&k).unwrap();
             }
-            t.flush().unwrap();
+            t.checkpoint().unwrap();
         }
         {
             // max_keys comes from the file, not from the argument.
-            let mut t: BTree<i32, String, FileStorage> = BTree::open_file(&path, 99, 8).unwrap();
+            let mut t: FileBTree<i32, String> = BTree::open_file(&path, 99, 8).unwrap();
             assert_eq!(t.max_keys(), 4);
             check(&mut t);
             assert_eq!(t.len(), 500 - 167);
             assert_eq!(t.get(&1).unwrap().as_deref(), Some("row 1"));
             assert_eq!(t.get(&3).unwrap(), None);
             t.insert(3, "back".into()).unwrap();
-            // No explicit flush: dropping the tree flushes it.
+            // No checkpoint: the change is only in the log.
         }
-        let mut t: BTree<i32, String, FileStorage> = BTree::open_file(&path, 4, 8).unwrap();
+        let mut t: FileBTree<i32, String> = BTree::open_file(&path, 4, 8).unwrap();
         assert_eq!(t.get(&3).unwrap().as_deref(), Some("back"));
         check(&mut t);
         drop(t);
-        std::fs::remove_file(path).unwrap();
+        remove_db(&path);
     }
 
     #[test]
@@ -1304,10 +1458,10 @@ mod tests {
         let path = temp_path("foreign");
         std::fs::write(&path, vec![0u8; PAGE_SIZE]).unwrap();
         assert!(matches!(
-            BTree::<i32, i32, _>::open_file(&path, 4, 8),
+            FileBTree::<i32, i32>::open_file(&path, 4, 8),
             Err(Error::NotADatabase)
         ));
-        std::fs::remove_file(path).unwrap();
+        remove_db(&path);
     }
 
     #[test]
@@ -1315,7 +1469,7 @@ mod tests {
         for (max_keys, frames) in [(3, 1), (3, 4), (4, 64), (5, 3), (8, 2), (8, 64)] {
             let mut rng = XorShift(0x9E37_79B9_7F4A_7C15 ^ (max_keys * 31 + frames) as u64);
             let mut tree: BTree<i32, i32> =
-                BTree::open(MemoryStorage::new(), max_keys, frames).unwrap();
+                BTree::open(MemoryStorage::new(), MemoryLog::new(), max_keys, frames).unwrap();
             let mut model = BTreeMap::new();
             for step in 0..4000 {
                 let key = rng.below(300) as i32;
@@ -1341,5 +1495,293 @@ mod tests {
             let want: Vec<_> = model.into_iter().collect();
             assert_eq!(tree.entries().unwrap(), want);
         }
+    }
+
+    /// Reopens what would be on disk if the process died right now.
+    fn crash(tree: &BTree<i32, i32>) -> BTree<i32, i32> {
+        let (data, log) = (tree.wal().data().clone(), tree.wal().log().clone());
+        BTree::open(data, log, 3, 4).unwrap()
+    }
+
+    #[test]
+    fn every_committed_operation_survives_a_crash() {
+        let mut t = tree(3);
+        for k in 0..50 {
+            t.insert(k, k).unwrap();
+            let mut back = crash(&t);
+            check(&mut back);
+            assert_eq!(back.entries().unwrap(), t.entries().unwrap());
+        }
+        t.remove(&10).unwrap();
+        t.checkpoint().unwrap();
+        assert_eq!(t.wal().log_len(), 0);
+        let mut back = crash(&t);
+        assert_eq!(back.entries().unwrap(), t.entries().unwrap());
+        assert_eq!(back.wal().recovery().log_bytes, 0);
+    }
+
+    #[test]
+    fn reads_and_misses_log_nothing() {
+        let mut t = tree(3);
+        t.insert(1, 1).unwrap();
+        let len = t.wal().log_len();
+        t.get(&1).unwrap();
+        t.remove(&2).unwrap();
+        t.range(&0, &9).unwrap();
+        assert_eq!(t.wal().log_len(), len);
+    }
+
+    /// Cuts the log after every possible number of bytes, as a power failure
+    /// during a write could, and checks that recovery lands exactly on the
+    /// last operation whose commit record is complete.
+    #[test]
+    fn recovers_from_a_log_torn_at_any_byte() {
+        let mut t: BTree<i32, i32> =
+            BTree::open(MemoryStorage::new(), MemoryLog::new(), 3, 2).unwrap();
+        let mut rng = XorShift(7);
+        let mut model = BTreeMap::new();
+        for k in 0..20 {
+            t.insert(k, 0).unwrap();
+            model.insert(k, 0);
+        }
+        t.checkpoint().unwrap();
+
+        // (log length, contents) after each commit
+        let mut states = vec![(0, model.clone())];
+        for i in 0..40 {
+            let key = rng.below(30) as i32;
+            if rng.below(2) == 0 {
+                t.insert(key, i).unwrap();
+                model.insert(key, i);
+            } else {
+                t.remove(&key).unwrap();
+                model.remove(&key);
+            }
+            states.push((t.wal().log_len() as usize, model.clone()));
+        }
+
+        let bytes = t.wal().log().bytes();
+        for cut in 0..=bytes.len() {
+            let log = MemoryLog::from(bytes[..cut].to_vec());
+            let mut back: BTree<i32, i32> = BTree::open(t.wal().data().clone(), log, 3, 4).unwrap();
+            let (_, want) = states.iter().rfind(|(len, _)| *len <= cut).unwrap();
+            let want: Vec<_> = want.iter().map(|(k, v)| (*k, *v)).collect();
+            assert_eq!(back.entries().unwrap(), want, "log cut at byte {cut}");
+            check(&mut back);
+        }
+    }
+
+    /// Makes the n-th I/O operation fail, and optionally all later ones.
+    struct Fuse {
+        left: Cell<Option<u32>>,
+        sticky: bool,
+    }
+
+    impl Fuse {
+        fn spend(&self) -> io::Result<()> {
+            match self.left.get() {
+                Some(0) => {
+                    if !self.sticky {
+                        self.left.set(None);
+                    }
+                    Err(io::Error::other("simulated disk failure"))
+                }
+                Some(n) => {
+                    self.left.set(Some(n - 1));
+                    Ok(())
+                }
+                None => Ok(()),
+            }
+        }
+    }
+
+    struct Flaky<T> {
+        inner: T,
+        fuse: Rc<Fuse>,
+    }
+
+    impl Storage for Flaky<MemoryStorage> {
+        fn page_count(&self) -> u32 {
+            self.inner.page_count()
+        }
+        fn read_page(&mut self, id: PageId, buf: &mut Page) -> io::Result<()> {
+            self.fuse.spend()?;
+            self.inner.read_page(id, buf)
+        }
+        fn write_page(&mut self, id: PageId, buf: &Page) -> io::Result<()> {
+            if let Err(e) = self.fuse.spend() {
+                // A torn page: only the first half reaches the disk.
+                let mut torn = [0; PAGE_SIZE];
+                self.inner.read_page(id, &mut torn)?;
+                torn[..20].copy_from_slice(&buf[..20]);
+                self.inner.write_page(id, &torn)?;
+                return Err(e);
+            }
+            self.inner.write_page(id, buf)
+        }
+        fn allocate(&mut self) -> io::Result<PageId> {
+            self.fuse.spend()?;
+            self.inner.allocate()
+        }
+        fn sync(&mut self) -> io::Result<()> {
+            self.fuse.spend()
+        }
+    }
+
+    impl Log for Flaky<MemoryLog> {
+        fn len(&self) -> u64 {
+            self.inner.len()
+        }
+        fn read_at(&mut self, offset: u64, buf: &mut [u8]) -> io::Result<()> {
+            self.fuse.spend()?;
+            self.inner.read_at(offset, buf)
+        }
+        fn write_at(&mut self, offset: u64, bytes: &[u8]) -> io::Result<()> {
+            if let Err(e) = self.fuse.spend() {
+                self.inner.write_at(offset, &bytes[..bytes.len() / 2])?;
+                return Err(e);
+            }
+            self.inner.write_at(offset, bytes)
+        }
+        fn truncate(&mut self, len: u64) -> io::Result<()> {
+            self.fuse.spend()?;
+            self.inner.truncate(len)
+        }
+        fn sync(&mut self) -> io::Result<()> {
+            self.fuse.spend()
+        }
+    }
+
+    /// Fails every single I/O operation in turn, checkpoints included, and
+    /// checks that the failed operation had no effect, both in the running
+    /// tree and after a crash.
+    #[test]
+    fn survives_a_failure_of_any_io_operation() {
+        for sticky in [false, true] {
+            for n in 0.. {
+                let fuse = Rc::new(Fuse {
+                    left: Cell::new(None),
+                    sticky,
+                });
+                let storage = Flaky {
+                    inner: MemoryStorage::new(),
+                    fuse: fuse.clone(),
+                };
+                let log = Flaky {
+                    inner: MemoryLog::new(),
+                    fuse: fuse.clone(),
+                };
+                let mut t: BTree<i32, i32, _, _> = BTree::open(storage, log, 3, 2).unwrap();
+                t.set_auto_checkpoint(Some(1500));
+                fuse.left.set(Some(n));
+
+                let mut rng = XorShift(99);
+                let mut model = BTreeMap::new();
+                // With a dead disk the last operation is in doubt: its commit
+                // record may have been written although the sync failed.
+                let mut in_doubt = None;
+                for i in 0..70 {
+                    let key = rng.below(25) as i32;
+                    let mut next = model.clone();
+                    let result = if rng.below(3) > 0 {
+                        let old = next.insert(key, i);
+                        t.insert(key, i).map(|got| assert_eq!(got, old))
+                    } else {
+                        let old = next.remove(&key);
+                        t.remove(&key).map(|got| assert_eq!(got, old))
+                    };
+                    match result {
+                        Ok(()) => model = next,
+                        Err(_) if sticky => {
+                            in_doubt = Some(next);
+                            break;
+                        }
+                        Err(_) => check(&mut t),
+                    }
+                }
+                let untouched = fuse.left.get().is_some_and(|left| left > 0);
+                fuse.left.set(None);
+
+                let list = |m: &BTreeMap<i32, i32>| -> Vec<_> {
+                    m.iter().map(|(k, v)| (*k, *v)).collect()
+                };
+                let want = list(&model);
+                assert_eq!(t.entries().unwrap(), want, "running tree, failure {n}");
+                check(&mut t);
+
+                let (data, log) = (t.wal().data().inner.clone(), t.wal().log().inner.clone());
+                let mut back: BTree<i32, i32> = BTree::open(data, log, 3, 4).unwrap();
+                check(&mut back);
+                let got = back.entries().unwrap();
+                assert!(
+                    got == want || in_doubt.is_some_and(|m| got == list(&m)),
+                    "after a crash, failure {n}"
+                );
+                if untouched {
+                    assert!(n > 300, "only {n} failures exercised");
+                    break;
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn transactions_are_all_or_nothing() {
+        let mut t = tree(3);
+        for k in 0..20 {
+            t.insert(k, 0).unwrap();
+        }
+        let before = t.entries().unwrap();
+        let commits = |t: &BTree<i32, i32>| {
+            let records = t.wal().records().iter();
+            records
+                .filter(|r| matches!(r.kind, RecordKind::Commit { .. }))
+                .count()
+        };
+        let n = commits(&t);
+
+        let failed: Result<()> = t.transaction(|t| {
+            for k in 0..20 {
+                t.remove(&k)?;
+                t.insert(k + 100, 1)?;
+            }
+            assert_eq!(t.get(&100)?, Some(1), "sees its own writes");
+            assert!(matches!(t.checkpoint(), Err(Error::InTransaction)));
+            Err(Error::NotADatabase)
+        });
+        assert!(matches!(failed, Err(Error::NotADatabase)));
+        assert_eq!(t.entries().unwrap(), before);
+        check(&mut t);
+
+        let panicked = catch_unwind(AssertUnwindSafe(|| {
+            t.transaction(|t| -> Result<()> {
+                t.clear()?;
+                panic!("expected by this test")
+            })
+        }));
+        assert!(panicked.is_err());
+        assert_eq!(t.entries().unwrap(), before);
+
+        t.transaction(|t| {
+            for k in 20..40 {
+                t.insert(k, 0)?;
+            }
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(commits(&t), n + 1, "one commit for twenty inserts");
+        assert_eq!(crash(&t).len(), 40);
+        check(&mut t);
+    }
+
+    #[test]
+    fn the_log_is_checkpointed_when_it_grows() {
+        let mut t = tree(4);
+        t.set_auto_checkpoint(Some(4096));
+        for k in 0..500 {
+            t.insert(k, k).unwrap();
+            assert!(t.wal().log_len() < 4096);
+        }
+        assert_eq!(crash(&t).len(), 500);
     }
 }

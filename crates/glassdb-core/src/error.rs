@@ -17,6 +17,11 @@ pub enum Error {
     /// A key/value pair is too large to guarantee that a full node fits in a
     /// page.
     EntryTooLarge { size: usize, max: usize },
+    /// An operation inside a transaction failed, so all of it was rolled
+    /// back.
+    TransactionAborted,
+    /// The call is not allowed inside a transaction.
+    InTransaction,
 }
 
 pub type Result<T, E = Error> = std::result::Result<T, E>;
@@ -30,6 +35,10 @@ impl fmt::Display for Error {
             Error::MaxKeysOutOfRange { got, min, max } => {
                 write!(f, "max_keys must be between {min} and {max}, got {got}")
             }
+            Error::TransactionAborted => {
+                write!(f, "transaction rolled back: an operation in it failed")
+            }
+            Error::InTransaction => write!(f, "not allowed inside a transaction"),
             Error::EntryTooLarge { size, max } => write!(
                 f,
                 "entry of {size} bytes is too large: with this node size the limit is {max} bytes"

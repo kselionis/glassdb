@@ -5,9 +5,10 @@
 //! into a frame. When all frames are taken, the least recently used one is
 //! *evicted*; if it was modified (*dirty*) it is first written back.
 //!
-//! Writes only touch the frame. Storage sees them on eviction or on
-//! [`BufferPool::flush`], which is why a crash can lose recent writes. Fixing
-//! that is the job of the write-ahead log (milestone 3).
+//! Writes only touch the frame. Storage sees them on eviction, on
+//! [`BufferPool::write_back`] or on [`BufferPool::flush`]. In GlassDB the
+//! storage underneath is the write-ahead log (see [`crate::wal`]), so even a
+//! page evicted in the middle of an operation cannot damage the data file.
 //!
 //! A multi-threaded pool would also *pin* frames while they are in use so
 //! that they cannot be evicted underneath a reader. GlassDB is
@@ -138,8 +139,8 @@ impl<S: Storage> BufferPool<S> {
         Ok(page)
     }
 
-    /// Writes every dirty frame back and syncs storage.
-    pub fn flush(&mut self) -> io::Result<()> {
+    /// Writes every dirty frame back to storage, without syncing it.
+    pub fn write_back(&mut self) -> io::Result<()> {
         for frame in &mut self.frames {
             if let (Some(page), true) = (frame.page, frame.dirty) {
                 self.storage.write_page(page, &frame.data)?;
@@ -147,7 +148,27 @@ impl<S: Storage> BufferPool<S> {
                 frame.dirty = false;
             }
         }
+        Ok(())
+    }
+
+    /// Writes every dirty frame back and syncs storage.
+    pub fn flush(&mut self) -> io::Result<()> {
+        self.write_back()?;
         self.storage.sync()
+    }
+
+    /// Empties every frame without writing anything back.
+    pub fn discard(&mut self) {
+        self.frames.fill_with(Frame::empty);
+        self.table.clear();
+    }
+
+    pub fn storage(&self) -> &S {
+        &self.storage
+    }
+
+    pub fn storage_mut(&mut self) -> &mut S {
+        &mut self.storage
     }
 
     /// Flushes, then replaces the frames with `frames` empty ones.
@@ -237,11 +258,13 @@ impl<S: Storage> BufferPool<S> {
             .enumerate()
             .min_by_key(|(_, frame)| frame.last_used)
             .expect("pool has at least one frame");
-        let page = frame.page.take().expect("full frames hold a page");
+        let page = frame.page.expect("full frames hold a page");
         if frame.dirty {
+            // If this fails the frame stays as it was.
             self.storage.write_page(page, &frame.data)?;
             self.stats.disk_writes += 1;
         }
+        frame.page = None;
         self.table.remove(&page);
         self.stats.evictions += 1;
         self.events.push(PoolEvent::Evict {

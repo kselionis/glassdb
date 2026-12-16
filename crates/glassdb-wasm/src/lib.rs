@@ -3,7 +3,10 @@
 //! Structured data crosses the boundary as JSON strings: simple, debuggable
 //! in the browser console, and free of extra runtime dependencies.
 
-use glassdb_core::{BTree, Event, FrameView, NodeView, PoolEvent, PoolStats, PAGE_SIZE};
+use glassdb_core::{
+    BTree, Event, FrameView, Log, LogRecord, MemoryLog, MemoryStorage, NodeView, PageId, PoolEvent,
+    PoolStats, PAGE_SIZE,
+};
 use serde::Serialize;
 use wasm_bindgen::prelude::*;
 
@@ -36,12 +39,41 @@ struct Pool<'a> {
     events: &'a [PoolEvent],
 }
 
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct WalState<'a> {
+    records: &'a [LogRecord],
+    bytes: u64,
+    logged_pages: Vec<PageId>,
+}
+
 fn to_json<T: Serialize + ?Sized>(value: &T) -> String {
     serde_json::to_string(value).expect("serialising plain data cannot fail")
 }
 
 fn js(e: glassdb_core::Error) -> JsError {
     JsError::new(&e.to_string())
+}
+
+impl GlassTree {
+    fn open(
+        data: MemoryStorage,
+        log: MemoryLog,
+        max_keys: usize,
+        pool_frames: usize,
+    ) -> Result<GlassTree, JsError> {
+        let mut inner = BTree::open(data, log, max_keys, pool_frames).map_err(js)?;
+        // The playground has a button for that.
+        inner.set_auto_checkpoint(None);
+        Ok(GlassTree { inner })
+    }
+
+    fn restart(&mut self, log: MemoryLog) -> Result<String, JsError> {
+        let data = self.inner.wal().data().clone();
+        let frames = self.inner.pool().frame_count();
+        *self = Self::open(data, log, self.inner.max_keys(), frames)?;
+        Ok(to_json(&self.inner.wal().recovery()))
+    }
 }
 
 #[wasm_bindgen]
@@ -53,9 +85,12 @@ impl GlassTree {
         if pool_frames == 0 {
             return Err(JsError::new("the buffer pool needs at least one frame"));
         }
-        let inner =
-            BTree::open(glassdb_core::MemoryStorage::new(), max_keys, pool_frames).map_err(js)?;
-        Ok(GlassTree { inner })
+        Self::open(
+            MemoryStorage::new(),
+            MemoryLog::new(),
+            max_keys,
+            pool_frames,
+        )
     }
 
     /// Inserts a pair; returns the previous value, if any.
@@ -132,6 +167,39 @@ impl GlassTree {
             stats: pool.stats(),
             events: pool.events(),
         })
+    }
+
+    /// The write-ahead log as JSON (see `WalState`).
+    pub fn wal(&self) -> String {
+        let wal = self.inner.wal();
+        to_json(&WalState {
+            records: wal.records(),
+            bytes: wal.log_len(),
+            logged_pages: wal.logged_pages(),
+        })
+    }
+
+    /// Copies logged pages into the data file and empties the log.
+    pub fn checkpoint(&mut self) -> Result<(), JsError> {
+        self.inner.checkpoint().map_err(js)
+    }
+
+    /// Throws away everything in memory and recovers from the data file and
+    /// the log. Returns the recovery report as JSON.
+    pub fn crash(&mut self) -> Result<String, JsError> {
+        self.restart(self.inner.wal().log().clone())
+    }
+
+    /// Inserts a pair, but loses power when only part of its log records has
+    /// been written. Returns the recovery report as JSON.
+    #[wasm_bindgen(js_name = crashMidInsert)]
+    pub fn crash_mid_insert(&mut self, key: i32, value: String) -> Result<String, JsError> {
+        let before = self.inner.wal().log_len();
+        self.inner.insert(key, value).map_err(js)?;
+        let mut log = self.inner.wal().log().clone();
+        let written = (log.len() - before) * 3 / 5;
+        log.truncate(before + written).map_err(|e| js(e.into()))?;
+        self.restart(log)
     }
 
     /// Replaces the buffer pool with one of `frames` frames.

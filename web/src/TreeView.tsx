@@ -10,15 +10,17 @@ type Props = {
   /** Every node read so far. */
   touched: Set<number>;
   isKeyLit: (node: number, key: number) => boolean;
-  /** Pages currently in the buffer pool, mapped to whether they are dirty. */
-  cached: Map<number, boolean>;
+  /** Pages currently in the buffer pool. */
+  cached: Set<number>;
+  /** Pages whose newest version is only in the log. */
+  logged: Set<number>;
   selected: number | null;
   onSelect: (id: number) => void;
 };
 
 const PAD = 28;
 
-export function TreeView({ snap, roles, path, touched, isKeyLit, cached, selected, onSelect }: Props) {
+export function TreeView({ snap, roles, path, touched, isKeyLit, cached, logged, selected, onSelect }: Props) {
   const { placed, width, height } = useMemo(() => layoutTree(snap), [snap]);
   const all = [...placed.values()];
 
@@ -101,10 +103,14 @@ export function TreeView({ snap, roles, path, touched, isKeyLit, cached, selecte
                 page {p.node.id}
               </text>
               {cached.has(p.node.id) && (
-                <g className={`cache-badge${cached.get(p.node.id) ? " dirty" : ""}`}>
-                  <title>{cached.get(p.node.id) ? "in the buffer pool, modified (dirty)" : "in the buffer pool"}</title>
-                  <circle cx={p.w - 4} cy={-9} r={3.5} />
-                </g>
+                <circle className="badge" cx={p.w} cy={7} r={3.5}>
+                  <title>in the buffer pool</title>
+                </circle>
+              )}
+              {logged.has(p.node.id) && (
+                <circle className="badge logged" cx={p.w} cy={NODE_H - 6} r={3.5}>
+                  <title>newest version is only in the log</title>
+                </circle>
               )}
             </g>
           </g>

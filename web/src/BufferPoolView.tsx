@@ -4,7 +4,9 @@ type FrameStatus = { kind: "hit" | "miss"; evicted?: { page: number; dirty: bool
 
 const plural = (n: number, word: string) => `${n} ${word}${n === 1 ? "" : "s"}`;
 
-export function BufferPoolView({ pool, onSelect }: { pool: Pool; onSelect: (page: number) => void }) {
+type Props = { pool: Pool; logged: Set<number>; onSelect: (page: number) => void };
+
+export function BufferPoolView({ pool, logged, onSelect }: Props) {
   // What happened to each frame during the last operation.
   const status = new Map<number, FrameStatus>();
   for (const e of pool.events) {
@@ -34,7 +36,7 @@ export function BufferPoolView({ pool, onSelect }: { pool: Pool; onSelect: (page
               {evictions.length > 0 && (
                 <>
                   {" "}· <b className="c-evict">{plural(evictions.length, "eviction")}</b>
-                  {writeBacks > 0 && ` (${writeBacks} written back)`}
+                  {writeBacks > 0 && ` (${writeBacks} written to the log)`}
                 </>
               )}
             </>
@@ -53,11 +55,11 @@ export function BufferPoolView({ pool, onSelect }: { pool: Pool; onSelect: (page
               className={`frame${f.page === null ? " empty" : ""}${s ? ` s-${s.kind}` : ""}`}
               onClick={() => f.page !== null && onSelect(f.page)}
               disabled={f.page === null}
-              title={f.page === null ? "empty frame" : `frame ${f.frame} holds page ${f.page}${f.dirty ? " (dirty: changed since it was read)" : ""}`}
+              title={f.page === null ? "empty frame" : `frame ${f.frame} holds page ${f.page}${logged.has(f.page) ? " (newest version is only in the log)" : ""}`}
             >
               <span className="frame-no">frame {f.frame}</span>
               <span className="frame-page">{f.page === null ? "—" : `page ${f.page}`}</span>
-              {f.dirty && <span className="dirty" aria-label="dirty" />}
+              {f.page !== null && logged.has(f.page) && <span className="dirty" aria-label="only in the log" />}
               {s?.evicted && (
                 <span className="evicted">
                   evicted {s.evicted.page}

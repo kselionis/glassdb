@@ -3,8 +3,9 @@ import { GlassTree } from "./pkg/glassdb";
 import { TreeView } from "./TreeView";
 import { BufferPoolView } from "./BufferPoolView";
 import { PageInspector } from "./PageInspector";
-import { narrate, rolesOf, summarise } from "./narrate";
-import { READ_ONLY_EVENTS, type Op, type Pool, type Role, type Snapshot, type TraceEvent } from "./types";
+import { WalView } from "./WalView";
+import { narrate, narrateRecovery, rolesOf, summarise } from "./narrate";
+import { READ_ONLY_EVENTS, type Op, type Pool, type RecoveryReport, type Role, type Snapshot, type TraceEvent, type WalState } from "./types";
 
 const I32_MIN = -2147483648;
 const I32_MAX = 2147483647;
@@ -21,12 +22,14 @@ const POOL_SIZES = [1, 2, 4, 8, 16, 64];
 
 const readSnap = (t: GlassTree): Snapshot => JSON.parse(t.snapshot());
 const readPool = (t: GlassTree): Pool => JSON.parse(t.pool());
+const readWal = (t: GlassTree): WalState => JSON.parse(t.wal());
 const message = (e: unknown) => (e instanceof Error ? e.message : String(e));
 
-/** Builds a tree holding `entries`, then empties its cache so the next operation starts cold. */
+/** Builds a tree holding `entries`, then empties its log and cache so the next operation starts cold. */
 function buildTree(maxKeys: number, frames: number, entries: [number, string][]) {
   const t = new GlassTree(maxKeys, frames);
   for (const [k, v] of entries) t.insert(k, v);
+  t.checkpoint();
   t.setPoolFrames(frames);
   t.resetPoolStats();
   return t;
@@ -38,6 +41,9 @@ export default function App() {
 
   const [snap, setSnap] = useState<Snapshot>(() => readSnap(tree.current));
   const [pool, setPool] = useState<Pool>(() => readPool(tree.current));
+  const [wal, setWal] = useState<WalState>(() => readWal(tree.current));
+  const [newFrom, setNewFrom] = useState(Infinity);
+  const [recovery, setRecovery] = useState<string[] | null>(null);
   const [frames, setFrames] = useState(4);
   const [selected, setSelected] = useState<number | null>(null);
   const [before, setBefore] = useState<Snapshot>(snap);
@@ -89,9 +95,11 @@ export default function App() {
     (node: number, key: number) => {
       if (!op || !trace.length) return false;
       if (op.kind === "range") return touched.has(node) && shown.nodes.find((n) => n.id === node)?.kind === "leaf" && key >= op.lo && key < op.hi;
-      return key === op.key && roles.get(node) === "hit";
+      const committed = op.kind === "insert" && trace[step]?.type === "commit";
+      const isLeaf = shown.nodes.find((n) => n.id === node)?.kind === "leaf";
+      return key === op.key && (roles.get(node) === "hit" || (committed && isLeaf === true));
     },
-    [op, trace.length, touched, roles, shown],
+    [op, trace, step, touched, roles, shown],
   );
 
   // ----- operations -------------------------------------------------------
@@ -105,6 +113,15 @@ export default function App() {
     } catch (e) {
       setError(message(e));
     }
+  };
+
+  /** Shows the log, marking the records of the transaction in `tr`, if any. */
+  const showWal = (t: GlassTree, tr: TraceEvent[]) => {
+    const state = readWal(t);
+    const commits = state.records.filter((r) => r.kind.type === "commit");
+    const previous = commits.at(-2)?.lsn ?? 0;
+    setWal(state);
+    setNewFrom(tr.some((e) => e.type === "commit") ? previous + 1 : Infinity);
   };
 
   const execute = (next: Op) => {
@@ -146,6 +163,8 @@ export default function App() {
     setBefore(prev);
     setSnap(after);
     setPool(readPool(t));
+    showWal(t, tr);
+    setRecovery(null);
     setTrace(tr);
     setOp(next);
     setStep(animate ? 0 : tr.length - 1);
@@ -163,6 +182,13 @@ export default function App() {
   const replaceTree = (t: GlassTree, cmd: string, detail: string) => {
     tree.current.free();
     tree.current = t;
+    resync();
+    log(cmd, "ok", detail);
+  };
+
+  /** Shows the current tree from scratch, with no operation to replay. */
+  const resync = () => {
+    const t = tree.current;
     const s = readSnap(t);
     setSnap(s);
     setBefore(s);
@@ -173,7 +199,33 @@ export default function App() {
     setStep(0);
     setPlaying(false);
     setError(null);
-    log(cmd, "ok", detail);
+    showWal(t, []);
+    setRecovery(null);
+  };
+
+  const checkpoint = () => {
+    const pages = wal.loggedPages.length;
+    tree.current.checkpoint();
+    showWal(tree.current, []);
+    log("checkpoint", "ok", `${pages} page${pages === 1 ? "" : "s"} copied to the data file, log emptied`);
+  };
+
+  const crash = (insertedKey: number | null) => {
+    const t = tree.current;
+    const value = valueText.trim() || `row-${insertedKey}`;
+    try {
+      const json = insertedKey === null ? t.crash() : t.crashMidInsert(insertedKey, value);
+      const report: RecoveryReport = JSON.parse(json);
+      resync();
+      setRecovery(narrateRecovery(report, insertedKey));
+      log(
+        insertedKey === null ? "⚡ crash" : `⚡ crash during insert ${insertedKey}`,
+        `recovered ${t.len} keys`,
+        `${report.transactions} transaction${report.transactions === 1 ? "" : "s"} from the log`,
+      );
+    } catch (e) {
+      setError(message(e));
+    }
   };
 
   const allEntries = (): [number, string][] => JSON.parse(tree.current.entries());
@@ -188,7 +240,7 @@ export default function App() {
     tree.current.resetPoolStats();
     setFrames(n);
     setPool(readPool(tree.current));
-    log(`set pool frames = ${n}`, "ok", "cache flushed and emptied");
+    log(`set pool frames = ${n}`, "ok", "cache emptied");
   };
 
   const insertRandom = (count: number) => {
@@ -201,6 +253,7 @@ export default function App() {
       if (t.insert(k, `row-${k}`) === undefined) added.push(k);
       if (t.len >= 100) break;
     }
+    t.checkpoint();
     t.setPoolFrames(frames);
     t.resetPoolStats();
     replaceTree(t, `insert ${added.length} random`, added.join(", "));
@@ -208,10 +261,8 @@ export default function App() {
 
   const reset = () => replaceTree(buildTree(snap.maxKeys, frames, []), "reset", "empty tree");
 
-  const cached = useMemo(
-    () => new Map(pool.frames.filter((f) => f.page !== null).map((f) => [f.page!, f.dirty])),
-    [pool],
-  );
+  const cached = useMemo(() => new Set(pool.frames.flatMap((f) => (f.page === null ? [] : [f.page]))), [pool]);
+  const logged = useMemo(() => new Set(wal.loggedPages), [wal]);
   // Peeking at a page never touches the cache, so this is safe during render.
   const pageBytes = selected !== null && selected < snap.pageCount ? tree.current.pageBytes(selected) : null;
 
@@ -253,7 +304,7 @@ export default function App() {
           </svg>
           <div>
             <h1>GlassDB</h1>
-            <p>A database you can see through. This is its storage engine: a B+tree whose nodes are 4 KiB pages behind an LRU buffer pool, written in Rust and running in your browser via WebAssembly.</p>
+            <p>A database you can see through. This is its storage engine: a B+tree of 4 KiB pages with an LRU buffer pool and a write-ahead log, written in Rust and running in your browser via WebAssembly.</p>
           </div>
         </div>
         <dl className="stats">
@@ -338,7 +389,7 @@ export default function App() {
               <li><i className="sw change" /> split · merge · new root</li>
               <li><i className="sw borrow" /> borrow from sibling</li>
               <li><i className="dot" /> page is in the buffer pool</li>
-              <li><i className="dot dirty" /> …and dirty: not yet written back</li>
+              <li><i className="dot dirty" /> newest version is only in the log</li>
             </ul>
           </section>
         </aside>
@@ -351,10 +402,19 @@ export default function App() {
             touched={touched}
             isKeyLit={isKeyLit}
             cached={cached}
+            logged={logged}
             selected={selected}
             onSelect={(id) => setSelected((s) => (s === id ? null : id))}
           />
-          <BufferPoolView pool={pool} onSelect={setSelected} />
+          <BufferPoolView pool={pool} logged={logged} onSelect={setSelected} />
+          <WalView
+            wal={wal}
+            newFrom={newFrom}
+            onSelect={setSelected}
+            onCheckpoint={checkpoint}
+            onCrash={() => crash(null)}
+            onCrashMidInsert={() => withKey(crash)}
+          />
           <div className="console" aria-live="polite">
             {lines.length === 0 && <div className="hint">Insert a key and watch the leaves split. Try 22, then 23 and 24.</div>}
             {lines.map((l) => (
@@ -384,7 +444,13 @@ export default function App() {
           {selected !== null && pageBytes && (
             <PageInspector page={selected} bytes={pageBytes} onClose={() => setSelected(null)} />
           )}
-          {trace.length === 0 ? (
+          {recovery ? (
+            <ol className="recovery">
+              {recovery.map((text, i) => (
+                <li key={i}>{text}</li>
+              ))}
+            </ol>
+          ) : trace.length === 0 ? (
             <p className="muted">Run an operation to see every step the engine takes. Use ← → to step through. Click a node to see the bytes of its page.</p>
           ) : (
             <ol>
@@ -404,8 +470,14 @@ export default function App() {
           <details className="explainer">
             <summary>Pages and the buffer pool</summary>
             <p>Each node is stored in its own 4 KiB <b>page</b>, the unit a disk reads and writes. Page 0 holds the header (root page, free list, entry count). Click any node to see its bytes.</p>
-            <p>Disks are slow, so pages are cached in a fixed number of memory <b>frames</b>. A <b>hit</b> finds the page already cached; a <b>miss</b> reads it from disk. When every frame is taken the least recently used page is <b>evicted</b>, and if it was changed (<b>dirty</b>) it is written back first.</p>
+            <p>Disks are slow, so pages are cached in a fixed number of memory <b>frames</b>. A <b>hit</b> finds the page already cached; a <b>miss</b> reads it from disk. When every frame is taken the least recently used page is <b>evicted</b>, and if the current operation changed it (<b>dirty</b>) it is written to the log first.</p>
             <p>Try 1 frame, then 16: same tree, very different I/O. Pages freed by merges go on a <b>free list</b> and are reused before the file grows.</p>
+          </details>
+          <details className="explainer">
+            <summary>The write-ahead log</summary>
+            <p>One insert can change several pages. If power failed after writing only some of them, the tree would be broken. So changes never go straight to the data file: they are appended to a <b>log</b>, followed by a <b>commit</b> record.</p>
+            <p>After a crash the log is read back. Transactions with a commit record are kept; anything after the last one is ignored. Every record has a <b>checksum</b>, so a half-written one is recognised.</p>
+            <p>A <b>checkpoint</b> copies logged pages into the data file and empties the log. Try <b>Crash mid-insert</b>: the insert is lost, the tree is not.</p>
           </details>
         </aside>
       </main>

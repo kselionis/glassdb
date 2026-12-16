@@ -36,6 +36,23 @@ export type PoolEvent =
 
 export type Pool = { frames: FrameView[]; stats: PoolStats; events: PoolEvent[] };
 
+export type LogRecord = {
+  lsn: number;
+  offset: number;
+  size: number;
+  kind: { type: "page"; page: number } | { type: "commit"; pages: number };
+};
+
+export type WalState = { records: LogRecord[]; bytes: number; loggedPages: number[] };
+
+export type RecoveryReport = {
+  logBytes: number;
+  transactions: number;
+  pages: number;
+  uncommittedRecords: number;
+  tornBytes: number;
+};
+
 export type TraceEvent =
   | { type: "visit"; node: number }
   | { type: "found"; node: number }
@@ -49,10 +66,11 @@ export type TraceEvent =
   | { type: "borrowFromRight"; from: number; to: number }
   | { type: "merge"; into: number; removed: number }
   | { type: "rootCollapsed"; old: number; new: number }
-  | { type: "scanLeaf"; node: number };
+  | { type: "scanLeaf"; node: number }
+  | { type: "commit"; lsn: number; pages: number };
 
 /** Events that only read the tree; everything else changes its shape. */
-export const READ_ONLY_EVENTS = new Set<TraceEvent["type"]>(["visit", "found", "notFound", "scanLeaf"]);
+export const READ_ONLY_EVENTS = new Set<TraceEvent["type"]>(["visit", "found", "notFound", "scanLeaf", "commit"]);
 
 export type Op =
   | { kind: "insert"; key: number; value: string }
